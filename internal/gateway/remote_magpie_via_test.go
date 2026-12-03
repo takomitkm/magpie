@@ -91,10 +91,23 @@ func TestRemoteMagpieListLoopsNoMore(t *testing.T) {
 	if v, ok := via["rem/up/m1"]; !ok || !slices.Equal(v, []string{"peer", self}) {
 		t.Errorf("rem/up/m1 is listed through %v, %v; want [peer %s]; list %v", v, ok, self, via)
 	}
-	// the auto/ group of m1 here has the remote's m1 in it, so it reaches
-	// the other magpie too: listed back to it, it is left out there
-	if v, ok := via["auto/m1"]; !ok || !slices.Equal(v, []string{"peer", self}) {
-		t.Errorf("auto/m1 is listed through %v, %v; want [peer %s], its members' magpies and this one; list %v", v, ok, self, via)
+	// the auto/ group of m1 here has the remote's m1 in it. A group is
+	// served here, not fetched from a magpie: it has no way of its own, so
+	// the peer's way is not joined into it. Listed back to the peer it is
+	// kept, with this magpie alone; the member that reaches the peer is
+	// left out on its own row (rem/up/m1 above), not by dropping the group.
+	if v, ok := via["auto/m1"]; !ok || !slices.Equal(v, []string{self}) {
+		t.Errorf("auto/m1 is listed through %v, %v; want this magpie (%s) alone, not its members' magpies; list %v", v, ok, self, via)
+	}
+	// the peer would have dropped the old union: its own name in the chain
+	// made loops() true. With the group served through this magpie alone,
+	// the peer keeps it, while the member that reaches the peer is still
+	// dropped on its own row.
+	if catalog.Loops(via["auto/m1"]) {
+		t.Errorf("the peer would drop auto/m1 as a loop: via %v", via["auto/m1"])
+	}
+	if !slices.Equal(via["rem/up/m1"], []string{"peer", self}) {
+		t.Errorf("the member that came back from the peer is not marked as such: %v", via["rem/up/m1"])
 	}
 	if _, ok := via["rem/back/own/m1"]; ok {
 		t.Errorf("this magpie's own model came back through the remote: %v", via)
