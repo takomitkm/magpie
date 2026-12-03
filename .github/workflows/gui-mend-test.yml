@@ -28,4 +28,4 @@ jobs:
           cache: false
 
       - name: mend tests
-        run: go test ./internal/gui/ -run '^(TestScreenBackFrom|TestAppWndProcSaysTheScreenIsBack|TestAppWndProcHandlesWindows)$' -count=1 -v
+        run: go test ./internal/gui/ -run '^(TestScreenBackFrom|TestAppWndProcSaysTheScreenIsBack|TestAppWndProcHandlesWindows|TestAppWndProcMatchesTheLowWordMask)$' -count=1 -v
