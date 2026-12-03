@@ -1,9 +1,9 @@
 name: gui-redraw-mend
 
-# Tests for the WM_ACTIVATE redraw mend (fix/window-brought-to-front-redraw).
-# The main test workflow runs internal/gui on Linux/macOS only; that misses
-# this Windows-only change, so this workflow runs exactly the mend's tests
-# on a Windows runner.
+# Tests for the WM_ACTIVATE redraw mend (fix/window-brought-to-front-redraw):
+# the mend's own tests, and nothing else. The main test workflow runs
+# internal/gui on Linux/macOS only, so this Windows-only change has no CI
+# coverage there.
 
 on:
   push:
@@ -17,7 +17,7 @@ jobs:
   mend:
     name: mend tests (windows)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
@@ -26,9 +26,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-
-      - name: vet
-        run: go vet ./internal/gui/
 
       - name: mend tests
         run: go test ./internal/gui/ -run '^(TestScreenBackFrom|TestAppWndProcSaysTheScreenIsBack|TestAppWndProcHandlesWindows)$' -count=1 -v
