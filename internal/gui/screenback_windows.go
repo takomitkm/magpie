@@ -5,6 +5,7 @@ package gui
 import (
 	"log"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/wailsapp/wails/v3/pkg/w32"
@@ -56,6 +57,17 @@ var (
 
 // displayOff: the display was last said to be off.
 var displayOff atomic.Bool
+
+// waActive, waClickActive and waInactive are WM_ACTIVATE's low word: a
+// window brought to front, clicked to the front, and left alone.
+// waDefault is a menu's activation, which brings no window to front of
+// another app. wmActivate itself is efficiency_windows.go's.
+const (
+	waActive      = 1
+	waClickActive = 2
+	waInactive    = 0
+	waDefault     = 3
+)
 
 // watchScreenBack has Wails' main-thread window told when the session is
 // unlocked and when the display goes off or on; on the main thread, once.
@@ -142,6 +154,15 @@ var appWndProc = func(hwnd uintptr, msg uint32, wParam, lParam uintptr) (uintptr
 	if why := screenBackFrom(msg, wParam, lParam); why != "" {
 		if f := screenBack.Load(); f != nil {
 			(*f)(why)
+		}
+	}
+	if msg == wmActivate && ((wParam&0xffff) == waActive || (wParam&0xffff) == waClickActive) {
+		// a window brought to front draws itself again: one that sat
+		// behind another app can keep a white surface (activateMend).
+		if f := activateMend.Load(); f != nil && !mending.Load() {
+			mending.Store(true)
+			(*f)()
+			time.AfterFunc(redrawGap, func() { mending.Store(false) })
 		}
 	}
 	return screensWndProc(hwnd, msg, wParam, lParam)

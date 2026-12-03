@@ -4,6 +4,7 @@ package gui
 
 import (
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -52,5 +53,55 @@ func TestAppWndProcSaysTheScreenIsBack(t *testing.T) {
 	appWndProc(0, wmWTSSessionChange, 0x7, 0)
 	if len(said) != 1 || said[0] != "the session was unlocked" {
 		t.Fatalf("said %q, want one unlock", said)
+	}
+}
+
+// The app's interceptor hands an activation on: only WA_ACTIVE or
+// WA_CLICKACTIVE draw, and not while a mend is on.
+func TestAppWndProcHandlesWindows(t *testing.T) {
+	fired := make(chan struct{}, 10)
+	mend := func() { fired <- struct{}{} }
+	was := activateMend.Load()
+	activateMend.Store(&mend)
+	t.Cleanup(func() { activateMend.Store(was) })
+
+	// waActive and waClickActive bring a window to front, one mend each;
+	// a mend holds the next off for redrawGap, so they come one at a time.
+	for _, activate := range []uintptr{waActive, waClickActive} {
+		appWndProc(0, wmActivate, activate, 0)
+		select {
+		case <-fired:
+		default:
+			t.Fatal("want a mend")
+		}
+		waitHoldoff(t)
+	}
+	// waInactive and a menu's waDefault don't.
+	appWndProc(0, wmActivate, waInactive, 0)
+	appWndProc(0, wmActivate, waDefault, 0)
+	select {
+	case <-fired:
+		t.Fatal("mend fired for waInactive or waDefault")
+	default:
+	}
+	// While one mend is on, another activation is held off.
+	mending.Store(true)
+	appWndProc(0, wmActivate, waActive, 0)
+	select {
+	case <-fired:
+		t.Fatal("mend fired while mending was on")
+	default:
+	}
+	mending.Store(false)
+}
+
+// waitHoldoff waits until a mend is no longer holding another off, so
+// tests that fire several activations don't fight the production holdoff.
+func waitHoldoff(t *testing.T) {
+	for i := 0; i < 200 && mending.Load(); i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if mending.Load() {
+		t.Fatal("the holdoff never released")
 	}
 }

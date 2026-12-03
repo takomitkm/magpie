@@ -135,6 +135,11 @@ func (h *host) mendOnWake() {
 	})
 	back := func(why string) { application.InvokeAsync(func() { h.redrawOpen(why) }) }
 	screenBack.Store(&back)
+	// a window brought to front draws again too: one that sat behind
+	// another app can keep a white surface (see activateMend), the same
+	// mend as a wake, on the main thread.
+	mend := func() { application.InvokeAsync(func() { h.redrawOpen("the window was brought to front") }) }
+	activateMend.Store(&mend)
 	h.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		application.InvokeAsync(watchScreenBack)
 	})
@@ -143,6 +148,20 @@ func (h *host) mendOnWake() {
 // screenBack is what the screen coming back does (mendOnWake), nil until
 // the app is up.
 var screenBack atomic.Pointer[func(why string)]
+
+// activateMend is what a window coming to the front does (mendOnWake):
+// a window that sat covered for a while can keep a white surface once
+// Chromium's compositor learns it need not redraw (#6106, #6207), and
+// there is no wake about it: the screen stayed on, only the window moved
+// behind another app's. Brought back, it draws it again.
+var activateMend atomic.Pointer[func()]
+
+// mending says a mend is on, so a hide/show that follows an activation
+// doesn't start a second one.
+var mending atomic.Bool
+
+// redrawGap is how long a window's redraw holds off another one.
+const redrawGap = 150 * time.Millisecond
 
 // redrawOpen draws each open window again (redrawShown), saying why in the
 // log; on the main thread.
