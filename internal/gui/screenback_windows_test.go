@@ -95,6 +95,45 @@ func TestAppWndProcHandlesWindows(t *testing.T) {
 	mending.Store(false)
 }
 
+// The low word is what WM_ACTIVATE's wParam carries; the high word is
+// Windows' activation state flags and must not break the test —
+// WM_ACTIVATE also arrives with the low word alone, and with a high
+// word set. A condition written wParam == waActive (no mask) would pass
+// the plain activations and break here; mask-matching must not.
+func TestAppWndProcMatchesTheLowWordMask(t *testing.T) {
+	fired := make(chan struct{}, 10)
+	mend := func() { fired <- struct{}{} }
+	was := activateMend.Load()
+	activateMend.Store(&mend)
+	t.Cleanup(func() { activateMend.Store(was) })
+
+	// high word set: still a bring-to-front, must draw
+	appWndProc(0, wmActivate, waActive|(1<<16), 0)
+	select {
+	case <-fired:
+	default:
+		t.Fatal("high-word activation should still draw")
+	}
+	waitHoldoff(t)
+
+	// the other bring-to-front kind with a high word set
+	appWndProc(0, wmActivate, waClickActive|(1<<16), 0)
+	select {
+	case <-fired:
+	default:
+		t.Fatal("high-word click activation should still draw")
+	}
+	waitHoldoff(t)
+
+	// an inactive activation with the top half set is still inactive
+	appWndProc(0, wmActivate, waInactive|(1<<16), 0)
+	select {
+	case <-fired:
+		t.Fatal("high-word inactive activation drew")
+	default:
+	}
+}
+
 // waitHoldoff waits until a mend is no longer holding another off, so
 // tests that fire several activations don't fight the production holdoff.
 func waitHoldoff(t *testing.T) {
