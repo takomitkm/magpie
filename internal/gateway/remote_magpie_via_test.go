@@ -96,6 +96,16 @@ func TestRemoteMagpieListLoopsNoMore(t *testing.T) {
 	if v, ok := via["auto/m1"]; !ok || !slices.Equal(v, []string{self}) {
 		t.Errorf("auto/m1 is listed through %v, %v; want this magpie (%s) alone; list %v", v, ok, self, via)
 	}
+	// the peer would have dropped the old union: its own name in the chain
+	// made loops() true. With the group served through this magpie alone,
+	// the peer keeps it, while the member that reaches the peer is still
+	// dropped on its own row.
+	if catalog.Loops(via["auto/m1"]) {
+		t.Errorf("the peer would drop auto/m1 as a loop: via %v", via["auto/m1"])
+	}
+	if !slices.Equal(via["rem/up/m1"], []string{"peer", self}) {
+		t.Errorf("the member that came back from the peer is not marked as such: %v", via["rem/up/m1"])
+	}
 	if _, ok := via["rem/back/own/m1"]; ok {
 		t.Errorf("this magpie's own model came back through the remote: %v", via)
 	}
