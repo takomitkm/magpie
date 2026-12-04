@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"sync/atomic"
 	"unicode"
@@ -844,6 +845,7 @@ type textCallTidy struct {
 	held    string
 	holding bool
 	native  bool
+	reason  string         // the reply's reasoning_content, for reasoningCall
 	last    map[string]any // the last chunk read, for the ones made
 }
 
@@ -930,6 +932,9 @@ func (t *textCallTidy) line(line []byte) []byte {
 	if calls, _ := delta["tool_calls"].([]any); len(calls) > 0 && !t.native {
 		pre, t.native = t.settle(), true
 	}
+	if r, isStr := delta["reasoning_content"].(string); isStr && r != "" && !t.native {
+		t.reason += r
+	}
 	if s, isStr := delta["content"].(string); isStr && s != "" {
 		s = t.pending + s
 		t.pending = ""
@@ -970,6 +975,19 @@ func (t *textCallTidy) line(line []byte) []byte {
 			pre = append(pre, t.settle()...)
 		}
 	}
+	// a call written into reasoning_content only (opt-in, #8896): the reply
+	// made none, its content is empty, and it ended stop
+	if f, _ := ch["finish_reason"].(string); f != "" && reasoningCallsOn && !t.native &&
+		strings.TrimSpace(t.pending) == "" && strings.TrimSpace(t.held) == "" && t.reason != "" {
+		if c, _, ok := reasoningCall(t.reason, t.names); ok {
+			tcs := []any{map[string]any{"index": 0, "id": textCallID(), "type": "function",
+				"function": map[string]any{"name": c.Name, "arguments": string(c.Args)}}}
+			pre = append(pre, t.chunk(map[string]any{"tool_calls": tcs}, nil)...)
+			ch["finish_reason"] = "tool_calls"
+			changed = true
+		}
+		t.reason = ""
+	}
 	if !changed {
 		return append(pre, line...)
 	}
@@ -989,6 +1007,86 @@ func (t *textCallTidy) line(line []byte) []byte {
 func mayWriteCalls(b []byte, names map[string]bool) bool {
 	return names != nil && (bodyHas(b, "tool_call") || bodyHas(b, "DSML") ||
 		bodyHas(b, "invoke name=") || bodyHas(b, "function_calls"))
+}
+
+const (
+	OPEN  = "<tool_call>"
+	CLOSE = "</tool_call>"
+)
+
+// reasoningCall is the narrow rescue of a call a model writes into its
+// reasoning_content: the reply made no call of its own (the caller checks
+// that and that the reply holds no visible text), the reasoning ends with
+// exactly one complete block, and the name is offered with arguments the
+// readers can take. It is opt-in (MAGPIE_TEXTCALL_REASONING=1): a block in
+// thinking is a draft, and the model sometimes drafts the call it goes on
+// not to make.
+func reasoningCall(s string, names map[string]bool) (writtenCall, string, bool) {
+	end := strings.LastIndex(s, CLOSE)
+	if end < 0 {
+		return writtenCall{}, "", false
+	}
+	open := strings.LastIndex(s[:end], OPEN)
+	if open < 0 {
+		return writtenCall{}, "", false
+	}
+	if strings.TrimSpace(s[end+len(CLOSE):]) != "" {
+		return writtenCall{}, "", false
+	}
+	lead := s[:open]
+	if strings.Contains(lead, OPEN) || strings.Contains(lead, CLOSE) {
+		return writtenCall{}, "", false
+	}
+	calls, rest, good := parseTextCalls(s[open:end+len(CLOSE)], names)
+	if !good || len(calls) != 1 || strings.TrimSpace(rest) != "" {
+		return writtenCall{}, "", false
+	}
+	return calls[0], lead, true
+}
+
+// reasoningCallsOn is the opt-in switch of reasoningCall: off unless
+// MAGPIE_TEXTCALL_REASONING is 1, since a call in thinking is a draft.
+var reasoningCallsOn = os.Getenv("MAGPIE_TEXTCALL_REASONING") == "1"
+
+// reasoningCallFor makes the call msg's reasoning_content ends with, when
+// the reply made no call and holds no visible text. Called only with
+// reasoningCallsOn (draft space) and a stop reply.
+func reasoningCallFor(msg map[string]json.RawMessage, names map[string]bool) bool {
+	if names == nil {
+		return false
+	}
+	var native []json.RawMessage
+	if decodeJSON(msg["tool_calls"], &native) == nil && len(native) > 0 {
+		return false
+	}
+	var content string
+	if decodeJSON(msg["content"], &content) != nil || strings.TrimSpace(content) != "" {
+		return false
+	}
+	var reason string
+	for _, k := range []string{"reasoning_content", "reasoning"} {
+		var v string
+		if decodeJSON(msg[k], &v) == nil && v != "" {
+			reason = v
+			break
+		}
+	}
+	if reason == "" {
+		return false
+	}
+	call, lead, ok := reasoningCall(reason, names)
+	if !ok {
+		return false
+	}
+	tcs := []map[string]any{{"id": textCallID(), "type": "function",
+		"function": map[string]any{"name": call.Name, "arguments": string(call.Args)}}}
+	msg["tool_calls"], _ = marshalPlain(tcs)
+	if strings.TrimSpace(lead) != "" {
+		msg["reasoning_content"], _ = marshalPlain(strings.TrimSpace(lead))
+	} else {
+		delete(msg, "reasoning_content")
+	}
+	return true
 }
 
 // wholeTextCalls reads the calls written into the content of a whole Chat

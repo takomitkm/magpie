@@ -759,6 +759,13 @@ func (t *chatWhole) flush() []byte {
 			}
 			mended = true
 		}
+		// a call written into reasoning_content (opt-in, the shape Xing4.1
+		// gives its lost turns): only when the reply made none, its content
+		// is empty and it ended stop
+		if reasoningCallsOn && string(bytes.TrimSpace(c["finish_reason"])) == `"stop"` && reasoningCallFor(msg, t.names) {
+			c["finish_reason"] = json.RawMessage(`"tool_calls"`)
+			mended = true
+		}
 		// calls the upstream made, ended "stop" (chatTidy)
 		var native []json.RawMessage
 		if string(bytes.TrimSpace(c["finish_reason"])) == `"stop"` && decodeJSON(msg["tool_calls"], &native) == nil && len(native) > 0 {
