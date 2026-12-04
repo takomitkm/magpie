@@ -598,8 +598,9 @@ func paramCall(s string, names map[string]bool) (writtenCall, int, bool) {
 }
 
 var (
-	glmPair = lazyre.New(`(?s)^\s*<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>`)
-	glmName = lazyre.New(`^\s*([^\s<>{}"]+)\s*`)
+	glmPair  = lazyre.New(`(?s)^\s*<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>`)
+	xingPair = lazyre.New(`(?s)^\s*<param_key>(.*?)</param_key>\s*<param_value>(.*?)</param_value>`)
+	glmName  = lazyre.New(`^\s*([^\s<>{}"]+)\s*`)
 )
 
 // glmCall reads GLM's own call (#906, nullburn: GLM-5.3-Flash through
@@ -608,6 +609,13 @@ var (
 // each argument, then </tool_call>. A value that is JSON (a number, an
 // object, a list, true) is taken as it, as GLM's template writes them;
 // else it is the string it says. It says how much of s it took.
+//
+// The same shape with the pairs spelled <param_key>…</param_key>
+// <param_value>…</param_value> is XingChen's Xing4.1-Preview (through a
+// Chat provider, in ZCode): a long session wrote <tool_call>Bash<
+// param_key>command</param_key><param_value>…</param_value></tool_call>
+// into its text and ended the turn with stop, so the client showed the
+// markup and ran nothing. A reader accepts either spelling of the pair.
 func glmCall(s string, names map[string]bool) (writtenCall, int, bool) {
 	m := glmName.FindStringSubmatchIndex(s)
 	if m == nil || !names[s[m[2]:m[3]]] {
@@ -617,6 +625,9 @@ func glmCall(s string, names map[string]bool) (writtenCall, int, bool) {
 	args := map[string]any{}
 	for {
 		p := glmPair.FindStringSubmatchIndex(s[n:])
+		if p == nil {
+			p = xingPair.FindStringSubmatchIndex(s[n:])
+		}
 		if p == nil {
 			break
 		}
