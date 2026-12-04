@@ -91,10 +91,10 @@ func TestRemoteMagpieListLoopsNoMore(t *testing.T) {
 	if v, ok := via["rem/up/m1"]; !ok || !slices.Equal(v, []string{"peer", self}) {
 		t.Errorf("rem/up/m1 is listed through %v, %v; want [peer %s]; list %v", v, ok, self, via)
 	}
-	// the auto/ group of m1 here has the remote's m1 in it, so it reaches
-	// the other magpie too: listed back to it, it is left out there
-	if v, ok := via["auto/m1"]; !ok || !slices.Equal(v, []string{"peer", self}) {
-		t.Errorf("auto/m1 is listed through %v, %v; want [peer %s], its members' magpies and this one; list %v", v, ok, self, via)
+	// the auto/ group of m1 here has the remote's m1 in it, but the group's
+	// own chain does not inherit one member's route back through the peer
+	if v, ok := via["auto/m1"]; !ok || !slices.Equal(v, []string{self}) {
+		t.Errorf("auto/m1 is listed through %v, %v; want this magpie (%s) alone; list %v", v, ok, self, via)
 	}
 	if _, ok := via["rem/back/own/m1"]; ok {
 		t.Errorf("this magpie's own model came back through the remote: %v", via)
