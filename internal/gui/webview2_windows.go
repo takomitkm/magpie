@@ -136,17 +136,28 @@ func webView2Failed(app *application.App, err error) {
 		ver = fmt.Sprint(app.Env.Info().PlatformInfo["WebView2"])
 	}
 	log.Printf("magpie: %v (WebView2 runtime %q, profile folder %s, held by another process: %t)", err, ver, dir, !webView2Free(dir))
-	if !webView2Failure(err) {
+	notify := isNotifyFailure(err)
+	if !webView2Failure(err) && !notify {
 		return
 	}
 	try := webView2Try(os.Getenv(webView2TryEnv)) + 1
 	if try < webView2Tries {
-		log.Printf("magpie: starting again (start %d of %d)", try+1, webView2Tries)
+		why := "webview2"
+		if notify {
+			why = "single instance still held by a magpie that is quitting"
+		}
+		log.Printf("magpie: %s, starting again (start %d of %d)", why, try+1, webView2Tries)
 		if rerr := update.Respawn(fmt.Sprintf("%s=%d", webView2TryEnv, try)); rerr != nil {
 			log.Println("magpie: starting again:", rerr)
 		} else {
 			return
 		}
+	}
+	if notify {
+		// Retries still land on a held instance that hasn't released its
+		// mutex; exit quietly. The WebView2 notice below would mislabel it,
+		// and the running instance is on its way out on its own.
+		return
 	}
 	title, body := webView2FailedNotice(trayLang(settings.Shared().Lang, systemLang), err.Error(), ver)
 	procMessageBoxW.Call(0,

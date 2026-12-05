@@ -210,6 +210,24 @@ func webView2Failure(err error) bool {
 	return strings.Contains(m, "webview2")
 }
 
+// isNotifyFailure says whether err is Wails handing a second launch over to
+// a first instance that is already on its way out: "failed to notify first
+// instance". Its text does not contain "webview2", so webView2Failure is
+// false for it and the start would otherwise exit and leave the gateway's
+// port down until the machine is restarted (a new build installed by the
+// updater starts this magpie after the old one has logged "ended: quit" but
+// before Windows has released Wails' single-instance mutex; the message-only
+// window the new process looks for is already gone). Retrying a few times,
+// like a WebView2 failure, lets the mutex lapse on its own between starts.
+func isNotifyFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "failed to notify first instance") ||
+		strings.Contains(m, "unable to notify other instance")
+}
+
 // webView2Try is the number of starts already made, from the env value.
 func webView2Try(v string) int {
 	n, err := strconv.Atoi(v)
