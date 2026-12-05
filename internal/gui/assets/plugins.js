@@ -540,6 +540,18 @@
   const install = async (pkg, nm) => {
     if (!await replaceOK(pkg)) return;
     act(pkg, "add", { spec: pkg }, () => {
+      // #9044: this plugin signs in to a provider another plugin already
+      // signs in to. Say it in the install's own notice, the way the row
+      // below says it (clashLine's words, so no new strings to translate) —
+      // not only when the user goes looking at the list. Either direction:
+      // a provider another serves, and one this install took over.
+      const e = entryOf(pkg);
+      const clashes = e?.off || e?.error ? [] : e?.clashes || [];
+      if (clashes.length) {
+        const nameOfSpec = (spec) => { const o = (mine?.plugins || []).find((x) => x.spec === spec); return o ? shownName(o) : label(spec); };
+        status(clashGroups(e, clashes).map((g) => clashLine(e, g, nameOfSpec).textContent).join(" · "), "warn");
+        return;
+      }
       const subs = subsOf(pkg);
       status(subs.length ? t("{name} is installed — sign in to use it", { name: nm }) : t("{name} is installed", { name: nm }), "ok");
     });
