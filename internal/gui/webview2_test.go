@@ -80,6 +80,40 @@ func TestWebView2Failure(t *testing.T) {
 	}
 }
 
+// A single-instance handover failure is not a WebView2 startup failure: its
+// text has no "webview2" in it, so webView2Failure alone cannot get it into
+// the retry path (the gateway stayed down for hours). isNotifyFailure is what
+// lets webView2Failed retry it, then exit quietly when the retries run out.
+// Failure modes: both phrasings Wails uses, case variations, and no false
+// positives on ordinary WebView2 errors or nil.
+func TestIsNotifyFailure(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"failed to notify", errors.New("failed to notify first instance: unable to notify other instance"), true},
+		{"unable to notify", errors.New("unable to notify other instance"), true},
+		{"upper case", errors.New("FAILED TO NOTIFY FIRST INSTANCE: boom"), true},
+		{"webview2 controller", errors.New("timed out waiting for the WebView2 controller"), false},
+		{"webview2 loader", errors.New("error calling Webview2Loader: boom"), false},
+		{"unrelated", errors.New("something else"), false},
+		{"nil", nil, false},
+	}
+	for _, c := range cases {
+		if got := isNotifyFailure(c.err); got != c.want {
+			t.Errorf("%s: %t, want %t", c.name, got, c.want)
+		}
+	}
+	// The reason this helper exists: the notify error is invisible to the
+	// existing WebView2 classifier, so both must hold at once.
+	notify := errors.New("failed to notify first instance: unable to notify other instance")
+	if webView2Failure(notify) || !isNotifyFailure(notify) {
+		t.Fatalf("notify error must be classified as notify, not webview2: webView2Failure=%t isNotifyFailure=%t",
+			webView2Failure(notify), isNotifyFailure(notify))
+	}
+}
+
 func TestWebView2Try(t *testing.T) {
 	if webView2Try("") != 0 || webView2Try("2") != 2 || webView2Try("-1") != 0 || webView2Try("x") != 0 {
 		t.Fatal("try")
