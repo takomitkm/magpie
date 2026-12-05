@@ -540,6 +540,17 @@
   const install = async (pkg, nm) => {
     if (!await replaceOK(pkg)) return;
     act(pkg, "add", { spec: pkg }, () => {
+      // #9044: this plugin signs in to a provider another plugin already
+      // signs in to. Say it in the install's own notice, the way the row
+      // below says it (clashLine's words, so no new strings to translate) —
+      // not only when the user goes looking at the list. Either direction:
+      // a provider another serves, and one this install took over.
+      const e = entryOf(pkg);
+      const clashes = e?.off || e?.error ? [] : e?.clashes || [];
+      if (clashes.length) {
+        status(clashGroups(e, clashes).map((g) => clashLine(e, g, nameOfSpec).textContent).join(" · "), "warn");
+        return;
+      }
       const subs = subsOf(pkg);
       status(subs.length ? t("{name} is installed — sign in to use it", { name: nm }) : t("{name} is installed", { name: nm }), "ok");
     });
@@ -1406,6 +1417,10 @@
     return (listings || []).find((x) => x.package === pkg)?.name || e.ownName || (isGit(e.spec) && e.package) || label(e.spec);
   }
 
+  // an installed plugin's spec, as its name reads in a clash row: the one
+  // installed plugin with it, else the spec's own name (#9044)
+  const nameOfSpec = (spec) => { const o = (mine?.plugins || []).find((x) => x.spec === spec); return o ? shownName(o) : label(spec); };
+
   function installedRow(e) {
     const pkg = name(e.spec);
     const l = (listings || []).find((x) => x.package === pkg);
@@ -1484,7 +1499,6 @@
     // of them serves it; the row says which, and the other gets a way to
     // take it over, rather than the provider just going missing
     const clashes = e.off || e.error ? [] : e.clashes || [];
-    const nameOfSpec = (spec) => { const o = (mine?.plugins || []).find((x) => x.spec === spec); return o ? shownName(o) : label(spec); };
     const ask = asking?.pkg === pkg && !busy.size && (asking.op === "move" ? cands.length : moved.length) ? asking.op : "";
     if (ask === "move") {
       sub.textContent = t("{names} can run on it again, with the same accounts.", { names: cands.map((c) => c.name).join(t(", ")) });
