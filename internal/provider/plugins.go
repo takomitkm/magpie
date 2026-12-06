@@ -745,6 +745,8 @@ func pluginProviderServing(pp plugin.Provider, l pluginLogin, keys []string) Pro
 	// searches, as a relay is said to (#2027): its client's web_search goes
 	// to it as sent, on the APIs it has an address for (searchesItself)
 	p.Searches = pp.Searches
+	// words its plugin said its upstream uses to refuse structured output
+	p.StructuredOutputRefusals = pp.StructuredOutputRefusals
 	return p
 }
 

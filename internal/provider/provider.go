@@ -381,6 +381,13 @@ type Provider struct {
 	// it as the client sent it, rather than given magpie's search (#359).
 	Searches bool `json:"searches,omitempty"`
 
+	// StructuredOutputRefusals are substrings of an upstream error telling
+	// a schema was turned away, declared by the provider's plugin (#3035).
+	// A 400/422 carrying one is treated as a structured-output refusal by
+	// the gateway; the statuses and the cascade stay CORE's. Plugins say
+	// only the words their own upstream uses.
+	StructuredOutputRefusals []string `json:"structuredOutputRefusals,omitempty"`
+
 	// CodexAsSent has a request Codex sends on the Responses API go to it
 	// as Codex sent it, its model name alone swapped: a relay that checks
 	// it is Codex's own (#1758: "Codex 客户端请求特征无效", 10014), which

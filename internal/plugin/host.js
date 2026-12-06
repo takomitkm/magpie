@@ -2437,6 +2437,9 @@ async function info(id, key, strict, limit, quiet, signal, refresh) {
     // request as the agent sent it (its bytes, path, query and headers),
     // which magpie then relays without a change of its own
     passthrough: cfg?.passthrough === true,
+    // words the provider's upstream uses to turn a schema away (#3035),
+    // read by CORE, never used by the plugin itself
+    structuredOutputRefusals: cfg?.structuredOutputRefusals,
     models: {},
   }
   if (md) for (const m of Object.values(md.models ?? {})) out.models[m.id] = fromModelsDev(md, m)
@@ -3005,6 +3008,7 @@ function rowOf(id, a, keys, stored, p, own) {
     searches: p.searches === true,
     deferredTools: p.deferredTools === true,
     passthrough: p.passthrough === true,
+    structuredOutputRefusals: p.structuredOutputRefusals,
     maxConcurrency: concurrencyOf(a),
     maxAccounts: atOnceOf(a),
     signedIn: keys.length > 0,

@@ -150,9 +150,23 @@ func formatRefused(model string) string { return "response_format:" + model }
 var formatRefusal = lazyre.New(`(?i)response_format|json_schema|json_object|output_config\.format|text\.format|structured.output|response_?mime_?type|response_?json_?schema|response_?schema`)
 
 // refusesFormat is whether an upstream's answer turned the request away
-// over its format.
-func refusesFormat(status int, body []byte) bool {
-	return (status == 400 || status == 422) && formatRefusal.Match(body)
+// over its format: its own words, or a word the provider declared its
+// upstream uses (a plugin's, #3035). A provider that declares none is
+// refused exactly as before.
+func refusesFormat(status int, body []byte, extra ...string) bool {
+	if status != 400 && status != 422 {
+		return false
+	}
+	if formatRefusal.Match(body) {
+		return true
+	}
+	lower := bytes.ToLower(body)
+	for _, w := range extra {
+		if w != "" && bytes.Contains(lower, bytes.ToLower([]byte(w))) {
+			return true
+		}
+	}
+	return false
 }
 
 // schemaRefused is how unfit remembers a provider turning away a schema

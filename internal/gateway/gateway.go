@@ -8916,7 +8916,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		res.Body.Close()
 		res.Body = io.NopCloser(bytes.NewReader(b))
-		if !refusesFormat(res.StatusCode, b) {
+		if !refusesFormat(res.StatusCode, b, p.StructuredOutputRefusals...) {
 			break
 		}
 		nb, ok := formatInBody(proto, body, object)
@@ -10786,7 +10786,7 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 				continue
 			}
 		}
-		if req.Format != nil && refusesFormat(res.StatusCode, b) {
+		if req.Format != nil && refusesFormat(res.StatusCode, b, p.StructuredOutputRefusals...) {
 			if to != provider.Anthropic && req.Format.Type == "json_schema" {
 				// a schema turned away by an upstream that takes any
 				// JSON object (DeepSeek; Xiaomi MiMo's Token Plan,

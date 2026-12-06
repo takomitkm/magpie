@@ -225,11 +225,15 @@ type Provider struct {
 	// with the agent's bytes (the model alone named as the plugin knows
 	// it), its path's query and its headers, none of magpie's changes;
 	// the reply goes back as it came (gateway/plugin_as_sent.go).
-	Passthrough bool    `json:"passthrough,omitempty"`
-	SignedIn    bool    `json:"signedIn"`
-	AuthType    string  `json:"authType"`
-	AccountID   string  `json:"accountId"`
-	Models      []Model `json:"models"`
+	Passthrough bool `json:"passthrough,omitempty"`
+	// StructuredOutputRefusals are words the plugin's upstream uses to
+	// turn a structured-output request away (#3035). CORE reads them from
+	// the provider config; the plugin does not take part in the fallback.
+	StructuredOutputRefusals []string `json:"structuredOutputRefusals,omitempty"`
+	SignedIn                 bool     `json:"signedIn"`
+	AuthType                 string   `json:"authType"`
+	AccountID                string   `json:"accountId"`
+	Models                   []Model  `json:"models"`
 	// ListKept says Models are the last good list, kept because this
 	// answer fell back (keepListed). The relist loop asks soon once, then
 	// leaves a plugin that keeps falling back on its normal interval.
