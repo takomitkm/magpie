@@ -178,13 +178,15 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         // aliases: a GitHub login, an X handle and a Discord name all find
         // the same person (the index carries all three, as data-k does)
         const aliasOf = (obj, login) => obj && (obj[login] ?? obj[login.toLowerCase()]);
-        const withAliases = data.people.find((p) => p.github && aliasOf(data.xAccounts, p.github) && aliasOf(data.discordNames, p.github));
+        const aliasesOf = (obj, login) => {
+          const v = aliasOf(obj, login);
+          return (Array.isArray(v) ? v : [v]).filter(Boolean).map(String);
+        };
+        const withAliases = data.people.find((p) => p.github && aliasesOf(data.xAccounts, p.github).length && aliasesOf(data.discordNames, p.github).length);
         if (withAliases) {
-          const x = aliasOf(data.xAccounts, withAliases.github);
-          const d = aliasOf(data.discordNames, withAliases.github);
-          for (const alias of [withAliases.github, x, d]) {
-            if (!alias) continue;
-            await input.fill(String(alias));
+          const aliases = [withAliases.github, ...aliasesOf(data.xAccounts, withAliases.github), ...aliasesOf(data.discordNames, withAliases.github)];
+          for (const alias of aliases) {
+            await input.fill(alias);
             await page.waitForTimeout(250);
             assert.ok((await page.locator(".cw-hit a").count()) > 0, `alias ${alias} did not find its person`);
           }
