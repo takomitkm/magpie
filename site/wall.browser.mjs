@@ -117,7 +117,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         assert.equal(await page.locator(".cw-n").textContent(), "");
         assert.equal(await page.locator(".cw-nav").count(), 1, "no pagination navigation");
         assert.match(await page.locator(".cw-where").textContent(), /Page 1 of|第 1 页|1 \/ \d+ ページ|页码|ページ/);
-        assert.equal(await page.locator('a.cw-pg[href="?p=2"]').count(), 1, "no next-page link");
+        assert.ok((await page.locator('a.cw-pg[href="?p=2"]').count()) >= 1, "no next-page link");
         assert.equal(await page.locator('a.cw-pg[href="?p=1"]').count(), 0, "previous link on page 1");
         const fb = await input.boundingBox();
         assert.ok(fb.x >= 0 && fb.x + fb.width <= width, `field off screen: ${JSON.stringify(fb)}`);
@@ -303,9 +303,10 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         assert.ok(n > 0 && n <= PAGE, `no-script page has ${n} rows`);
         assert.equal(await p2.locator(".cw-nav a.cw-pg").count() > 0, true, "no pagination links without script");
         if (shots) await p2.screenshot({ path: `${shots}/${ename}-${width}-${lang}-noscript.png` });
-        // pagination is an ordinary link
-        await p2.click('a.cw-pg[href="?p=2"]');
-        await p2.waitForURL(/\?p=2$/);
+        // pagination is an ordinary link (the nav has a numbered 2 and a
+        // next-page arrow; either one goes to page 2)
+        await p2.locator('a.cw-pg[href="?p=2"]').first().click();
+        await p2.waitForURL(/\?p=2$/, { timeout: 10000 });
         assert.ok((await rowsOf(p2).count()) <= PAGE, "no-script page 2 is unbounded");
         // the finder submits a GET search, rendered by the server
         await p2.goto(base + dir + "contributors", { waitUntil: "load" });
