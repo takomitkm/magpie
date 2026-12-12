@@ -1,5 +1,8 @@
 name: Contributors browser tests
 
+# Triggered on this branch by push and on pull requests once the path is
+# known on the default branch; both install Chromium and WebKit below.
+
 # The contributors wall's browser suites need Playwright's Chromium and
 # WebKit; the Test workflow's `node --test site/*.test.mjs` has no browsers
 # and leaves them out. This runs the two by-hand suites (site/wall.browser.mjs
