@@ -293,6 +293,9 @@ jobs:
         run: |
           sh -n site/public/install.sh
           node --test site/*.test.mjs
+      - name: Probe whether this fork starts feature-branch push runs
+        if: matrix.goos == 'linux'
+        run: echo probe-test-yml-on-perf-branch
       - name: GUI guards that need no browser
         if: matrix.goos == 'linux'
         # the rest of internal/gui/tests needs Playwright and isn't run here;
