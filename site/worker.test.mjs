@@ -652,6 +652,24 @@ test("sponsors: the home page and the READMEs link every sponsor through /go", a
   for (const s of SPONSORS.filter((s) => s.home)) assert.equal(home.includes(`href="/go/${s.id}/home"`), !s.homeEnded, s.id);
 });
 
+// Replaces only the contents of the first element whose opening tag is
+// <div id="wall">, scanning nested divs so the whole target is replaced
+// (Cloudflare's setInnerContent does this; a non-greedy </div> would stop
+// at the first child and leave stale markup behind).
+function setWallInner(html, inner) {
+  const open = html.indexOf('<div id="wall">');
+  if (open < 0) return html;
+  const from = open + '<div id="wall">'.length;
+  const re = /<\/?div\b/gi;
+  let depth = 0, at, end = -1;
+  re.lastIndex = from;
+  while ((at = re.exec(html))) {
+    if (at[0][1] === "/") { if (--depth === 0) { end = at.index; break; } }
+    else depth++;
+  }
+  return end < 0 ? html : html.slice(0, from) + inner + html.slice(end);
+}
+
 // HTMLRewriter is Cloudflare's; this stands in for the two uses here: a
 // selector's inner content set, and the body appended to
 class FakeRewriter {
@@ -665,7 +683,7 @@ class FakeRewriter {
         for (const [sel, h] of hs) {
           let inner, tail = "";
           h.element({ setInnerContent: (x) => (inner = x), append: (x) => (tail += x) });
-          if (sel === "#wall" && inner !== undefined) t = t.replace(/(<div id="wall">)[\s\S]*?(<\/div>)/, (_, a, b) => a + inner + b);
+          if (sel === "#wall" && inner !== undefined) t = setWallInner(t, inner);
           if (sel === "body") t = t.replace("</body>", tail + "</body>");
         }
         c.enqueue(new TextEncoder().encode(t));
@@ -702,6 +720,11 @@ test("contributors: each language's page gets a bounded page, and search, and ke
       const html = await get(path);
       // the finder is a GET form, the first page bounded, the nav present
       assert.match(html, /<div id="wall"><form class="cw-find" method="get" action="" role="search"><input id="cw-q" type="search" name="q" value="" /, path);
+      // the whole rendered wall, including its pagination, sits inside #wall:
+      // no stale fallback paragraph is left behind by a shallow replacement
+      const wall = html.slice(html.indexOf('<div id="wall">'));
+      assert.ok(wall.includes('class="cw-nav"'), `${path} has pagination inside #wall`);
+      assert.ok(!wall.slice(0, wall.indexOf('</form>')).includes('built from git history'), `${path} left stale content in #wall`);
       assert.match(html, /<div class="table-wrap cw-wrap" data-no-record><div class="cw-part" style="--h:\d+px"><table class="cw"><colgroup><col class="cw-c1"><col><\/colgroup><thead>/, path);
       // the page has only its PAGE rows, not all of them
       assert.ok((html.match(/<tr id="person/g) || []).length <= PAGE, `${path} bounds the rows`);
@@ -736,6 +759,65 @@ test("contributors: each language's page gets a bounded page, and search, and ke
   } finally {
     globalThis.HTMLRewriter = was;
   }
+});
+
+test("contributors: worker search feedback, empty query, invalid pages and escaping", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { PAGE, SEARCH_MAX } = await import("./credits.mjs");
+  const many = Array.from({ length: SEARCH_MAX + 20 }, (_, i) => ({ name: `person${i}`, github: `gh${i}`, releases: [{ v: "0.1.1", what: ["one change"] }] }));
+  const data = { people: many, xAccounts: { gh0: "XAlias" }, discordNames: { gh0: "DAlias" } };
+  const page = (p) => new URL(`./public${p}.html`, import.meta.url);
+  const env = { ASSETS: { fetch: async (r) => {
+    const p = new URL(r.url).pathname.replace(/\.html$/, "");
+    if (p === "/contributors.json") return new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json" } });
+    try { return new Response(readFileSync(page(p), "utf8"), { headers: { "Content-Type": "text/html; charset=utf-8" } }); } catch { return new Response("nf", { status: 404 }); }
+  } } };
+  const was = globalThis.HTMLRewriter;
+  globalThis.HTMLRewriter = FakeRewriter;
+  try {
+    const get = async (path) => (await worker.fetch(new Request(`https://usemagpie.ai${path}`, { headers: { Cookie: "lang=en" } }), env, ctx)).text();
+    // an empty-normalized query is an ordinary bounded page, not a full search
+    for (const q of ["@", "@@", "%20", "%E3%80%80"]) {
+      const html = await get(`/docs/contributors?q=${q}`);
+      assert.ok((html.match(/<tr /g) || []).length <= PAGE, `?q=${q} is unbounded`);
+      assert.ok(html.includes('class="cw-nav"'), `?q=${q} hid pagination`);
+    }
+    // a no-match search says so, not "the list isn't available"
+    const none = await get("/docs/contributors?q=nobody-at-all");
+    assert.ok(none.includes("No one matches that search."));
+    assert.ok(!none.includes("The list isn't available right now."));
+    // a capped search keeps the total and reports truncation
+    const capped = await get("/docs/contributors?q=person");
+    assert.equal((capped.match(/<tr /g) || []).length, SEARCH_MAX);
+    assert.ok(capped.includes(`Found ${many.length}`));
+    assert.ok(capped.includes(`Showing the first ${SEARCH_MAX} matches`));
+    // invalid pages clamp to page 1 and stay bounded
+    for (const p of ["abc", "0", "-1", String(many.length)]) {
+      const html = await get(`/docs/contributors?p=${p}`);
+      assert.ok((html.match(/<tr /g) || []).length <= PAGE, `?p=${p} is unbounded`);
+    }
+    // aliases and normalization: one query finds a name via X/Discord alias
+    for (const q of ["XAlias", "DAlias", "＠ｘＡｌｉａｓ"]) {
+      const html = await get(`/docs/contributors?q=${encodeURIComponent(q)}`);
+      assert.ok(html.includes("person0"), `${q} did not find its person`);
+    }
+    // the query is escaped where it is echoed back into the finder
+    const xss = await get('/docs/contributors?q=%22%3E%3Cscript%3Ealert%281%29%3C%2Fscript%3E');
+    assert.ok(!xss.includes('value="><script>'));
+    assert.ok(xss.includes("&quot;&gt;&lt;script&gt;"));
+  } finally { globalThis.HTMLRewriter = was; }
+});
+
+test("contributors: the test double replaces all of a nested #wall, like setInnerContent", async () => {
+  // The real HTMLRewriter replaces every descendant of #wall. A non-greedy
+  // </div> would stop at a nested child and leave the rest behind, so this
+  // proves the fake (and thus the tests it backs) models the real thing.
+  const nested = '<html><body><div id="wall"><div class="outer"><p>stale</p><div class="inner">old</div></div></div><p id="after">after</p></body></html>';
+  const r = new FakeRewriter().on("#wall", { element: (el) => el.setInnerContent('<div class="new"><table class="cw"></table></div>', { html: true }) });
+  const out = await r.transform(new Response(nested)).text();
+  assert.ok(out.includes('<div id="wall"><div class="new"><table class="cw"></table></div></div>'), out);
+  assert.ok(!out.includes("stale") && !out.includes("old"), `stale nested content survived: ${out}`);
+  assert.ok(out.includes('<p id="after">after</p>'), "content after #wall was disturbed");
 });
 
 test("contributors: the pages say how to be left off, and every docs footer links them", async () => {

@@ -1,18 +1,18 @@
-// The contributors page's finder and row links in real browsers: Chromium
-// and WebKit, each language, 1280 and 390 wide, and with script off. Not a
-// *.test.mjs, so CI's `node --test site/*.test.mjs` (no browsers there)
-// leaves it out; run it by hand where Playwright is on NODE_PATH, after
-// `node site/credits-cli.mjs wall` has built public/contributors.json (or
-// with WALL_JSON naming such a file, and REPLAY_JSON the replay's
-// public/contributors/replay.json):
+// The contributors page's finder, pagination and row links in real browsers:
+// Chromium and WebKit, each language, 1280 and 390 wide, with script on and
+// off. Not a *.test.mjs, so CI's `node --test site/*.test.mjs` (no browsers
+// there) leaves it out; run it by hand where Playwright is on NODE_PATH,
+// after `node site/credits-cli.mjs wall` has built public/contributors.json
+// (or with WALL_JSON / REPLAY_JSON pointing at such files):
 //   node site/wall.browser.mjs [screenshot-dir]
-// The server puts each language's table (renderWall) into the page's
-// #wall, as worker.js withWall does with the one the deploy rendered.
+// The local server mirrors worker.js withWall: it renders the requested page
+// (?p=N) or server search (?q=...) from the same fixture, and serves the
+// generated search index at /contributors/search.json.
 import { createServer } from "node:http";
 import { readFile, mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import assert from "node:assert/strict";
-import { renderWall } from "./credits.mjs";
+import { renderWall, searchIndex, PAGE, SEARCH_MAX, wallPages } from "./credits.mjs";
 
 const { chromium, webkit } = createRequire(import.meta.url)("playwright");
 const pub = new URL("./public/", import.meta.url);
@@ -21,18 +21,36 @@ if (shots) await mkdir(shots, { recursive: true });
 const data = JSON.parse(await readFile(process.env.WALL_JSON || new URL("contributors.json", pub), "utf8"));
 const replay = await readFile(process.env.REPLAY_JSON || new URL("contributors/replay.json", pub)).catch(() => null);
 if (!replay) console.log("no replay.json: the replay's checks are left out");
-const tables = Object.fromEntries(["en", "zh", "ja"].map((l) => [l, renderWall(data, l)]));
+const index = searchIndex(data);
+const indexJSON = JSON.stringify(index);
+const pages = wallPages(data.people);
+
+// A fixture's page, from the generated index, not from the old full DOM.
+const pageOf = (id) => (index.find((e) => e.id === id) || {}).p || 1;
+// Pick a fixture that is searchable by name and has enough changes to show
+// details, so the test does not depend on one hard-coded historical name.
+const fixture = index.find((e) => /^[A-Za-z][\w.-]{4,}$/.test(e.name) && e.k.length >= 1 && e.p > 1)
+  || index.find((e) => /^[A-Za-z][\w.-]{4,}$/.test(e.name))
+  || index[0];
+const ROW = fixture.id;
+const ROW_NAME = fixture.name;
+const ROW_QUERY = ROW_NAME.replace(/[^A-Za-z0-9]/g, "").slice(0, 8).toLowerCase();
+const ROW_PAGE = fixture.p;
 
 const types = { html: "text/html; charset=utf-8", js: "text/javascript", css: "text/css", json: "application/json", svg: "image/svg+xml", png: "image/png", txt: "text/plain" };
 const server = createServer(async (req, res) => {
-  let p = decodeURIComponent(new URL(req.url, "http://x").pathname).replace(/^\/+/, "");
+  const url = new URL(req.url, "http://x");
+  let p = decodeURIComponent(url.pathname).replace(/^\/+/, "");
   if (p === "contributors/replay.json" && replay) { res.writeHead(200, { "content-type": types.json }); res.end(replay); return; }
+  if (p === "contributors/search.json") { res.writeHead(200, { "content-type": types.json }); res.end(indexJSON); return; }
   if (!/\.\w+$/.test(p)) p += ".html";
   try {
     let body = await readFile(new URL(p, pub));
     const m = p.match(/^docs\/(?:(zh|ja)\/)?contributors\.html$/);
     if (m) {
-      body = String(body).replace(/<div id="wall">[\s\S]*?<\/div>/, () => `<div id="wall">${tables[m[1] || "en"]}</div>`);
+      const opts = { page: Number(url.searchParams.get("p")) || 1, q: url.searchParams.get("q") || "" };
+      const table = renderWall(data, m[1] || "en", opts);
+      body = String(body).replace(/<div id="wall">[\s\S]*?<\/div>/, () => `<div id="wall">${table}</div>`);
     }
     res.writeHead(200, { "content-type": types[p.split(".").pop()] || "application/octet-stream" });
     res.end(body);
@@ -44,30 +62,35 @@ const server = createServer(async (req, res) => {
 await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
 const base = `http://127.0.0.1:${server.address().port}`;
 
-const langs = { en: ["/docs/", "1 person", "Find a name"], zh: ["/docs/zh/", "1 人", "查找名字"], ja: ["/docs/ja/", "1 人", "名前で探す"] };
-const ROW = "lijiho96940561";
+// dir, "1 person", finder placeholder, no-match, found(n), capped(n), "Page 1 of N"
+const langs = {
+  en: ["/docs/", "1 person", "Find a name", "No one matches that search.", (n) => `Found ${n}`, (n) => `Showing the first ${n} matches`, (p, n) => `Page ${p} of ${n}`],
+  zh: ["/docs/zh/", "1 人", "查找名字", "没有找到匹配的人。", (n) => `找到 ${n} 人`, (n) => `仅显示前 ${n} 条结果`, (p, n) => `第 ${p} 页，共 ${n} 页`],
+  ja: ["/docs/ja/", "1 人", "名前で探す", "一致する人はいません。", (n) => `${n} 人見つかりました`, (n) => `最初の ${n} 件のみ表示`, (p, n) => `${p} / ${n} ページ`],
+};
 let fails = 0, runs = 0;
+const check = (name, fn) => { runs++; return Promise.resolve().then(fn).catch((e) => { fails++; console.log(`FAIL ${name}: ${e.message}`); }); };
 
 const visible = (page, sel) => page.$eval(sel, (el) => {
   const r = el.getBoundingClientRect();
   const pad = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
   return { top: r.top, bottom: r.bottom, pad, h: innerHeight };
 });
+const rowsOf = (p) => p.locator("table.cw tbody tr");
 
 for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
   const browser = await engine.launch();
   for (const width of [1280, 390]) {
-    for (const [lang, [dir, one, ph]] of Object.entries(langs)) {
+    for (const [lang, [dir, one, ph, none, found, capped, of]] of Object.entries(langs)) {
       const name = `${ename} ${width} ${lang}`;
-      runs++;
       const ctx = await browser.newContext({ viewport: { width, height: 800 } });
       const page = await ctx.newPage();
       const errors = [];
       page.on("pageerror", (e) => errors.push(String(e)));
-      try {
-        // a link to the row lands on it, under the sticky bar, highlighted
-        await page.goto(base + dir + "contributors#" + ROW, { waitUntil: "load" });
-        await page.waitForTimeout(300);
+      await check(name, async () => {
+        // --- a cross-page anchor lands on the row, under the sticky bar ---
+        await page.goto(base + dir + `contributors?p=${ROW_PAGE}#${ROW}`, { waitUntil: "load" });
+        await page.waitForTimeout(200);
         let r = await visible(page, "#" + ROW);
         assert.ok(r.top >= r.pad - 2 && r.top < r.h / 2, `the linked row isn't in view: ${JSON.stringify(r)}`);
         assert.equal(await page.$eval("#" + ROW, (el) => el.matches(":target")), true, "not the target");
@@ -76,57 +99,146 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         assert.notEqual(bg, plain, "the linked row isn't highlighted");
         if (shots) await page.screenshot({ path: `${shots}/${ename}-${width}-${lang}-anchor.png` });
 
-        // the field, empty: every row, no count
+        // --- initial page: bounded, paginated, finder visible ---
         const input = page.locator("#cw-q");
         assert.equal(await input.isVisible(), true, "the field is hidden");
         assert.equal(await input.getAttribute("placeholder"), ph);
-        const all = await page.locator("table.cw tbody tr").count();
-        assert.ok(all > 2000, `only ${all} rows`);
+        const first = await rowsOf(page).count();
+        assert.ok(first > 0 && first <= PAGE, `initial page has ${first} rows`);
         assert.equal(await page.locator(".cw-n").textContent(), "");
+        assert.equal(await page.locator(".cw-nav").count(), 1, "no pagination navigation");
+        assert.match(await page.locator(".cw-where").textContent(), /Page 1 of|第 1 页|1 \/ \d+ ページ|页码|ページ/);
+        assert.equal(await page.locator('a.cw-pg[href="?p=2"]').count(), 1, "no next-page link");
+        assert.equal(await page.locator('a.cw-pg[href="?p=1"]').count(), 0, "previous link on page 1");
         const fb = await input.boundingBox();
         assert.ok(fb.x >= 0 && fb.x + fb.width <= width, `field off screen: ${JSON.stringify(fb)}`);
-
-        // typing "lijiho" leaves that row, and says how many
-        await page.evaluate(() => scrollTo({ top: document.querySelector("#list").offsetTop - 84, behavior: "instant" }));
-        await input.fill("lijiho");
-        const shown = await page.locator("table.cw tbody tr:visible").evaluateAll((rs) => rs.map((r) => r.id));
-        assert.deepEqual(shown, [ROW]);
-        assert.equal(await page.locator(".cw-n").textContent(), one);
-        // the list is in parts (renderWall): only the part holding the row
-        // shows, and the last row shown has no rule under it
-        assert.equal(await page.locator(".cw-part:visible").count(), 1);
-        assert.equal(await page.$eval(`#${ROW} > td`, (td) => getComputedStyle(td).borderBottomWidth), "0px");
-        // any case, a leading @
-        await input.fill("@LIJIHO96940561");
-        assert.deepEqual(await page.locator("table.cw tbody tr:visible").evaluateAll((rs) => rs.map((r) => r.id)), [ROW]);
         assert.ok((await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)) <= 0, "the page scrolls sideways");
+
+        // --- page 2, a middle page and the last page: correct slices, bounded ---
+        if (pages > 1) {
+          await page.goto(base + dir + "contributors?p=2", { waitUntil: "load" });
+          const second = await rowsOf(page).count();
+          assert.ok(second > 0 && second <= PAGE, `page 2 has ${second} rows`);
+          const ids2 = await rowsOf(page).evaluateAll((rs) => rs.map((r) => r.id));
+          assert.ok(!ids2.includes(ROW) || ROW_PAGE === 2, "page 2 holds a page-1-only row");
+          assert.equal(await page.locator('a.cw-pg[href="?p=1"]').count(), 1, "no previous-page link");
+          const mid = Math.max(1, Math.floor(pages / 2));
+          await page.goto(base + dir + `contributors?p=${mid}`, { waitUntil: "load" });
+          assert.ok((await rowsOf(page).count()) <= PAGE, "middle page is unbounded");
+          await page.goto(base + dir + `contributors?p=${pages}`, { waitUntil: "load" });
+          const last = await rowsOf(page).count();
+          assert.ok(last > 0 && last <= PAGE, `last page has ${last} rows`);
+          assert.equal(await page.locator('a.cw-pg[href="?p=' + (pages + 1) + '"]').count(), 0, "next link past the last page");
+          // out-of-range and invalid pages clamp to a bounded page
+          await page.goto(base + dir + `contributors?p=${pages + 10}`, { waitUntil: "load" });
+          assert.ok((await rowsOf(page).count()) <= PAGE, "out-of-range page is unbounded");
+          await page.goto(base + dir + "contributors?p=abc", { waitUntil: "load" });
+          assert.ok((await rowsOf(page).count()) <= PAGE, "invalid page is unbounded");
+        }
+
+        // --- global live search: links to the right page and row anchor ---
+        await page.goto(base + dir + "contributors", { waitUntil: "load" });
+        await input.fill(ROW_QUERY);
+        await page.waitForSelector(".cw-hit a");
+        const hits = await page.locator(".cw-hit a").evaluateAll((as) => as.map((a) => ({ href: a.getAttribute("href"), text: a.textContent })));
+        assert.ok(hits.some((h) => h.href === `?p=${ROW_PAGE}#${ROW}` && h.text.toLowerCase().includes(ROW_QUERY.slice(0, 5))), JSON.stringify(hits));
+        assert.match(await page.locator(".cw-n").textContent(), /^Found|^找到|見つかり/, "status not updated after search");
         if (shots) await page.screenshot({ path: `${shots}/${ename}-${width}-${lang}-find.png` });
-        // nobody: the table goes, the count says 0
+
+        // clicking the cross-page result navigates to that page and row
+        await page.locator(`.cw-hit a[href="?p=${ROW_PAGE}#${ROW}"]`).click();
+        await page.waitForFunction((id) => !!document.getElementById(id), ROW);
+        assert.match(page.url(), new RegExp(`\\?p=${ROW_PAGE}#`));
+        r = await visible(page, "#" + ROW);
+        assert.ok(r.top >= r.pad - 2 && r.top < r.h / 2, "the result didn't land on the row");
+
+        // any case, a leading @, and NFKC-equivalent full-width characters
+        await input.fill("@" + ROW_NAME.toUpperCase());
+        await page.waitForSelector(".cw-hit a");
+        assert.match(await page.locator(".cw-n").textContent(), /^Found|^找到|^.+見つかり/, "no hit count");
+        const full = String(ROW_NAME).replace(/[A-Za-z0-9]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0xfee0));
+        await input.fill("＠" + full);
+        await page.waitForFunction(() => {
+          const t = document.querySelector(".cw-n").textContent;
+          return t.startsWith("Found") || t.startsWith("找到") || t.includes("見つかり");
+        });
+        assert.ok((await page.locator(".cw-hit a").count()) >= 1, "Unicode query did not find the row");
+
+        // aliases: a GitHub login, an X handle and a Discord name all find
+        // the same person (the index carries all three, as data-k does)
+        const aliasOf = (obj, login) => obj && (obj[login] ?? obj[login.toLowerCase()]);
+        const withAliases = data.people.find((p) => p.github && aliasOf(data.xAccounts, p.github) && aliasOf(data.discordNames, p.github));
+        if (withAliases) {
+          const x = aliasOf(data.xAccounts, withAliases.github);
+          const d = aliasOf(data.discordNames, withAliases.github);
+          for (const alias of [withAliases.github, x, d]) {
+            if (!alias) continue;
+            await input.fill(String(alias));
+            await page.waitForTimeout(250);
+            assert.ok((await page.locator(".cw-hit a").count()) > 0, `alias ${alias} did not find its person`);
+          }
+        }
+
+        // a query matching many entries says more exist (12 suggestions shown)
+        await input.fill("a");
+        await page.waitForTimeout(300);
+        const many = await page.locator(".cw-n").textContent();
+        assert.ok(many.includes(capped(12)) || many.includes("Found") || many.includes("找到") || many.includes("見つかり"), `no status for broad query: ${many}`);
+        assert.ok((await page.locator(".cw-hit a").count()) <= 12, "more than 12 suggestions");
+
+        // no live match: useful message, no suggestions, page rows untouched
+        const before = await rowsOf(page).count();
         await input.fill("zzqqxx-nobody");
-        assert.equal(await page.locator(".cw-wrap").isVisible(), false);
-        assert.match(await page.locator(".cw-n").textContent(), /^0\b/);
-        // Escape gives the whole list back
+        await page.waitForFunction((msg) => document.querySelector(".cw-n").textContent === msg, none);
+        assert.equal(await page.locator(".cw-hit a").count(), 0, "suggestions left for no-match query");
+        assert.equal(await rowsOf(page).count(), before, "live search must not remove page rows");
+        assert.ok((await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)) <= 0, "the page scrolls sideways");
+
+        // Escape on an ordinary page clears the field and suggestions in place
+        await input.fill(ROW_QUERY);
+        await page.waitForSelector(".cw-hit a");
+        const urlBefore = page.url();
         await page.keyboard.press("Escape");
         assert.equal(await input.inputValue(), "");
-        assert.equal(await page.locator("table.cw tbody tr:visible").count(), all);
-        // a part's last row, not the list's, keeps its rule
-        assert.equal(await page.$eval(".cw-part:first-child tbody tr:last-child > td", (td) => getComputedStyle(td).borderBottomWidth), "1px");
-        assert.equal(await page.$eval(".cw-part:last-child tbody tr:last-child > td", (td) => getComputedStyle(td).borderBottomWidth), "0px");
+        assert.equal(await page.locator(".cw-hit a").count(), 0);
+        assert.equal(await page.locator(".cw-n").textContent(), "");
+        assert.equal(page.url(), urlBefore, "Escape navigated on an ordinary page");
 
-        // a link to a row the filter hid brings the list back and lands on it
-        await input.fill("zzqqxx-nobody");
-        await page.evaluate(() => { location.hash = ""; });
-        await page.evaluate((id) => { location.hash = id; }, ROW);
-        await page.waitForFunction((id) => !document.getElementById(id).hidden, ROW);
-        r = await visible(page, "#" + ROW);
-        assert.ok(r.top >= r.pad - 2 && r.top < r.h / 2, `the hidden row wasn't brought into view: ${JSON.stringify(r)}`);
-        assert.equal(await input.inputValue(), "");
+        // Escape on a server-rendered ?q= page returns to the ordinary list
+        await page.goto(base + dir + `contributors?q=${encodeURIComponent(ROW_NAME)}`, { waitUntil: "load" });
+        assert.equal(await input.inputValue(), ROW_NAME);
+        const searched = await rowsOf(page).count();
+        assert.ok(searched > 0 && searched <= SEARCH_MAX, `server search has ${searched} rows`);
+        await input.focus();
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => !new URL(location.href).searchParams.has("q"));
+        assert.equal(page.url(), base + dir + "contributors", "Escape did not restore the plain path");
+        assert.ok((await rowsOf(page).count()) <= PAGE, "the restored list is unbounded");
 
-        // the replay fills the browser window and gives the page back as it was
+        // server no-match and truncation feedback, localized, in three paths
+        await page.goto(base + dir + "contributors?q=zzqqxx-nobody", { waitUntil: "load" });
+        assert.ok((await page.locator(".cw-wrap.cw-empty").textContent()).includes(none), "wrong no-match message");
+        await page.goto(base + dir + "contributors?q=a", { waitUntil: "load" });
+        const cappedStatus = await page.locator(".cw-n").textContent();
+        if (index.filter((e) => e.k.some((k) => k.includes("a"))).length > SEARCH_MAX) {
+          assert.ok(cappedStatus.includes(capped(SEARCH_MAX)), `no truncation feedback: ${cappedStatus}`);
+          assert.ok((await page.locator(".cw-n").textContent()).includes(found(index.filter((e) => e.k.some((k) => k.includes("a"))).length)));
+        }
+        assert.ok((await rowsOf(page).count()) <= SEARCH_MAX, "server search is unbounded");
+
+        // an empty-normalized server query is a bounded ordinary page
+        for (const q of ["@", "@@", "%20", "%E3%80%80"]) {
+          await page.goto(base + dir + `contributors?q=${q}`, { waitUntil: "load" });
+          assert.ok((await rowsOf(page).count()) <= PAGE, `?q=${q} rendered every row`);
+          assert.equal(await page.locator(".cw-nav").count(), 1, `?q=${q} hid pagination`);
+        }
+
+        // --- the replay still works with one page of rows ---
         if (replay) {
+          await page.goto(base + dir + `contributors?p=${ROW_PAGE}`, { waitUntil: "load" });
           await page.waitForSelector("#replay .rp-full");
           await page.evaluate(() => scrollTo({ top: document.getElementById("replay").offsetTop - 120, behavior: "instant" }));
-          const before = await page.evaluate(() => ({ y: scrollY, h: document.getElementById("replay").getBoundingClientRect().height, top: document.getElementById("list").getBoundingClientRect().top }));
+          const beforeR = await page.evaluate(() => ({ y: scrollY, h: document.getElementById("replay").getBoundingClientRect().height, top: document.getElementById("list").getBoundingClientRect().top }));
           await page.click("#replay .rp-full");
           await page.waitForTimeout(400);
           const big = await page.evaluate(() => {
@@ -138,39 +250,67 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           assert.ok(Math.abs(big.cv - big.sw) < 2, `the picture wasn't drawn at the new size: ${JSON.stringify(big)}`);
           assert.equal(big.pressed, "true");
           assert.equal(big.ov, "hidden", "the page behind still scrolls");
-          assert.ok(Math.abs(big.sy - before.y) < 1 && Math.abs(big.list - before.top) < 1, `the page behind moved: ${JSON.stringify([before, big])}`);
+          assert.ok(Math.abs(big.sy - beforeR.y) < 1 && Math.abs(big.list - beforeR.top) < 1, `the page behind moved: ${JSON.stringify([beforeR, big])}`);
           if (shots) await page.screenshot({ path: `${shots}/${ename}-${width}-${lang}-full.png` });
           await page.keyboard.press("Escape");
           const back = await page.evaluate(() => ({ y: scrollY, h: document.getElementById("replay").getBoundingClientRect().height, big: document.getElementById("replay").classList.contains("rp-big"), focus: document.activeElement.className, top: document.getElementById("list").getBoundingClientRect().top }));
-          assert.ok(!back.big && Math.abs(back.h - before.h) < 1 && Math.abs(back.y - before.y) < 1 && Math.abs(back.top - before.top) < 1, `not given back as it was: ${JSON.stringify([before, back])}`);
+          assert.ok(!back.big && Math.abs(back.h - beforeR.h) < 1 && Math.abs(back.y - beforeR.y) < 1 && Math.abs(back.top - beforeR.top) < 1, `not given back as it was: ${JSON.stringify([beforeR, back])}`);
           assert.match(back.focus, /rp-full/);
         }
-
-        // another case lands on the row's own id
-        await page.goto(base + dir + "contributors#Lijiho96940561", { waitUntil: "load" });
-        await page.waitForFunction((id) => location.hash === "#" + id, ROW);
         assert.equal(errors.length, 0, errors.join("\n"));
-      } catch (e) {
-        fails++;
-        console.log(`FAIL ${name}: ${e.message}`);
-      }
+      });
       await ctx.close();
 
-      // no script: the list is whole and the field never shows
+      // --- a stale index response cannot reopen suggestions after clearing ---
       runs++;
+      const raceCtx = await browser.newContext({ viewport: { width, height: 800 } });
+      const rp = await raceCtx.newPage();
+      await check(`${name} stale index`, async () => {
+        await rp.route("**/contributors/search.json", async (route) => {
+          await new Promise((ok) => setTimeout(ok, 600));
+          await route.fulfill({ status: 200, contentType: "application/json", body: indexJSON });
+        });
+        await rp.goto(base + dir + "contributors", { waitUntil: "load" });
+        const rin = rp.locator("#cw-q");
+        await rin.fill(ROW_QUERY);
+        await rp.waitForTimeout(180); // debounce fires, index fetch is delayed
+        await rin.fill("");           // the query is cleared before it resolves
+        await rp.keyboard.press("Escape");
+        await rp.waitForTimeout(800); // the old response resolves here
+        assert.equal(await rp.locator(".cw-hit a").count(), 0, "a stale result reopened after clearing");
+        assert.equal(await rp.locator(".cw-n").textContent(), "", "stale status left behind");
+      });
+      await raceCtx.close();
+
+      // --- no script: ordinary links and GET search, still bounded ---
       const off = await browser.newContext({ viewport: { width, height: 800 }, javaScriptEnabled: false });
       const p2 = await off.newPage();
-      try {
-        await p2.goto(base + dir + "contributors#" + ROW, { waitUntil: "load" });
-        assert.equal(await p2.locator(".cw-find").isVisible(), false, "the field shows without script");
-        assert.ok((await p2.locator("table.cw tbody tr:visible").count()) > 2000, "rows missing without script");
+      await check(`${name} no script`, async () => {
+        await p2.goto(base + dir + "contributors", { waitUntil: "load" });
+        assert.equal(await p2.locator(".cw-find").isVisible(), true, "the field is hidden without script");
+        const n = await rowsOf(p2).count();
+        assert.ok(n > 0 && n <= PAGE, `no-script page has ${n} rows`);
+        assert.equal(await p2.locator(".cw-nav a.cw-pg").count() > 0, true, "no pagination links without script");
+        if (shots) await p2.screenshot({ path: `${shots}/${ename}-${width}-${lang}-noscript.png` });
+        // pagination is an ordinary link
+        await p2.click('a.cw-pg[href="?p=2"]');
+        assert.match(p2.url(), /\?p=2$/);
+        assert.ok((await rowsOf(p2).count()) <= PAGE, "no-script page 2 is unbounded");
+        // the finder submits a GET search, rendered by the server
+        await p2.goto(base + dir + "contributors", { waitUntil: "load" });
+        await p2.fill("#cw-q", ROW_NAME);
+        await p2.press("#cw-q", "Enter");
+        await p2.waitForURL(/[?]q=/);
+        assert.ok((await rowsOf(p2).evaluateAll((rs) => rs.map((r) => r.id))).includes(ROW), "no-script search missed the row");
+        assert.ok((await rowsOf(p2).count()) <= SEARCH_MAX, "no-script search is unbounded");
+        assert.equal(await p2.inputValue("#cw-q"), ROW_NAME);
+        // no-match, and an ordinary row anchor on its own page
+        await p2.goto(base + dir + "contributors?q=zzqqxx-nobody", { waitUntil: "load" });
+        assert.ok((await p2.locator(".cw-wrap.cw-empty").textContent()).includes(none));
+        await p2.goto(base + dir + `contributors?p=${ROW_PAGE}#${ROW}`, { waitUntil: "load" });
         const r = await visible(p2, "#" + ROW);
         assert.ok(r.top >= 0 && r.top < r.h, `the linked row isn't in view without script: ${JSON.stringify(r)}`);
-        if (shots) await p2.screenshot({ path: `${shots}/${ename}-${width}-${lang}-noscript.png` });
-      } catch (e) {
-        fails++;
-        console.log(`FAIL ${name} no script: ${e.message}`);
-      }
+      });
       await off.close();
     }
   }

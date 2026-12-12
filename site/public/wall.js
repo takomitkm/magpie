@@ -25,6 +25,10 @@
   if (typeof module === "object" && module.exports) module.exports = { norm, matches, rowKeys };
   if (typeof document === "undefined") return;
 
+  // words the finder says, in the page's language (credits.mjs WORDS has the
+  // same server-side search strings); the status is the form's aria-live span
+  const L = { zh: { more: (n) => `还有 ${n} 人`, none: "没有找到匹配的人。", found: (n) => `找到 ${n} 人`, capped: (n) => `仅显示前 ${n} 条结果` }, ja: { more: (n) => `ほか ${n} 人`, none: "一致する人はいません。", found: (n) => `${n} 人見つかりました`, capped: (n) => `最初の ${n} 件のみ表示` } }[(document.documentElement.lang || "").slice(0, 2)] || { more: (n) => `${n} more`, none: "No one matches that search.", found: (n) => `Found ${n}`, capped: (n) => `Showing the first ${n} matches` };
+
   const form = document.querySelector(".cw-find");
   const wrap = document.querySelector(".cw-wrap");
   if (!form || !wrap) return;
@@ -37,7 +41,7 @@
 
   // --- a whole-list search, read once, lazily ---
   const INDEX = "/contributors/search.json";
-  let index = null, loading = null, results = null;
+  let index = null, loading = null, results = null, gen = 0;
   const loadIndex = () => {
     if (index) return Promise.resolve(index);
     if (loading) return loading;
@@ -46,12 +50,18 @@
   };
   const closeResults = () => { if (results) { results.remove(); results = null; } };
   // the matches, a few at a time, as links to the page each one is on
-  function showResults(q) {
+  function showResults(q, since) {
     closeResults();
     q = norm(q);
-    if (!q) return;
-    const hits = (index || []).filter((e) => matches(e.k || [e.name], q)).slice(0, 12);
-    if (!hits.length) { count.textContent = ""; return; }
+    // A query that changed while the index was loading owns this render;
+    // a superseded one must not reopen after Escape or a newer keystroke.
+    if (!q || since !== gen) return;
+    const all = (index || []).filter((e) => matches(e.k || [e.name], q));
+    if (!all.length) { count.textContent = L.none; return; }
+    const hits = all.slice(0, 12);
+    count.textContent = all.length > hits.length
+      ? `${L.found(all.length)} — ${L.capped(hits.length)} · ${L.more(all.length - hits.length)}`
+      : L.found(all.length);
     results = document.createElement("div");
     results.className = "cw-hit";
     for (const h of hits) {
@@ -66,14 +76,29 @@
   input.addEventListener("input", () => {
     clearTimeout(timer);
     const q = norm(input.value);
+    gen++;
     if (!q) { closeResults(); count.textContent = ""; return; }
     count.textContent = "…";
-    timer = setTimeout(() => loadIndex().then(() => showResults(q)), 120);
+    const since = gen;
+    timer = setTimeout(() => loadIndex().then(() => showResults(q, since)), 120);
   });
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && input.value) { e.preventDefault(); input.value = ""; closeResults(); count.textContent = ""; }
+    if (e.key === "Escape" && input.value) {
+      e.preventDefault();
+      gen++;
+      clearTimeout(timer);
+      input.value = "";
+      closeResults();
+      count.textContent = "";
+      // A page the server rendered from ?q= still shows filtered rows; the
+      // cleared input alone can't bring the ordinary list back. Go to the
+      // page's own path (preserving its language) without a history entry.
+      if (new URL(location.href).searchParams.has("q")) {
+        location.replace(location.pathname);
+      }
+    }
   });
-  addEventListener("click", (e) => { if (!e.target.closest(".cw-find, .cw-hit")) closeResults(); });
+  addEventListener("click", (e) => { if (!e.target.closest(".cw-find, .cw-hit")) { gen++; closeResults(); count.textContent = ""; } });
 
   // --- a row's card (usemagpie.ai/c/<id>, cards.js): its link is put in the
   // row a pointer or focus reaches and the row a link lands on, so the

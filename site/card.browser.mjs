@@ -15,7 +15,7 @@ import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { deflateSync } from "node:zlib";
 import assert from "node:assert/strict";
-import { renderWall, cards } from "./credits.mjs";
+import { renderWall, searchIndex, cards } from "./credits.mjs";
 import { page as cardPage } from "./cards.js";
 
 const { chromium, webkit } = createRequire(import.meta.url)("playwright");
@@ -26,7 +26,9 @@ const data = JSON.parse(await readFile(process.env.WALL_JSON || new URL("contrib
 const rp = JSON.parse(await readFile(process.env.REPLAY_JSON || new URL("contributors/replay.json", pub), "utf8"));
 const times = Object.fromEntries(rp.v.map((v, i) => [v, rp.t0 + rp.t[i] * 60]));
 const all = new Map(cards(data.people, times, data.plugins).map((c) => [c.id, c]));
-const tables = Object.fromEntries(["en", "zh", "ja"].map((l) => [l, renderWall(data, l)]));
+const index = searchIndex(data);
+const indexJSON = JSON.stringify(index);
+const pageOf = (id) => (index.find((e) => e.id === id) || {}).p || 1;
 
 // a 64px red PNG, made here
 function png(n, rgb) {
@@ -53,11 +55,16 @@ const server = createServer(async (req, res) => {
     return;
   }
   let p = decodeURIComponent(url.pathname).replace(/^\/+/, "");
+  if (p === "contributors/search.json") { res.writeHead(200, { "content-type": types.json }); res.end(indexJSON); return; }
   if (!/\.\w+$/.test(p)) p += ".html";
   try {
     let body = await readFile(new URL(p, pub));
     const m = p.match(/^docs\/(?:(zh|ja)\/)?contributors\.html$/);
-    if (m) body = String(body).replace(/<div id="wall">[\s\S]*?<\/div>/, () => `<div id="wall">${tables[m[1] || "en"]}</div>`);
+    if (m) {
+      const opts = { page: Number(url.searchParams.get("p")) || 1, q: url.searchParams.get("q") || "" };
+      const table = renderWall(data, m[1] || "en", opts);
+      body = String(body).replace(/<div id="wall">[\s\S]*?<\/div>/, () => `<div id="wall">${table}</div>`);
+    }
     res.writeHead(200, { "content-type": types[p.split(".").pop()] || "application/octet-stream" });
     res.end(body);
   } catch {
@@ -333,7 +340,8 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
     }
 
     // the wall: a link to the card on the row landed on, a row pointed at,
-    // and the rows a search narrows to
+    // and a search that finds a contributor on another page. The wall is
+    // paginated, so each fixture's row is opened on its own page.
     for (const [lang, [, , link]] of Object.entries(words)) {
       const name = `${ename} ${width} ${lang} wall`;
       runs++;
@@ -342,7 +350,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
       const page = await ctx.newPage();
       try {
         const dir = lang === "en" ? "/docs/" : `/docs/${lang}/`;
-        await page.goto(`${base}${dir}contributors#${XP.id}`, { waitUntil: "load" });
+        await page.goto(`${base}${dir}contributors?p=${pageOf(XP.id)}#${XP.id}`, { waitUntil: "load" });
         const a = page.locator(`#${XP.id} .cw-card`);
         assert.equal(await a.getAttribute("href"), `/c/${XP.id}`);
         assert.equal(await a.textContent(), link);
@@ -355,15 +363,39 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         assert.equal(await page.locator(`[id="${oid}"] .cw-card`).count(), 1, "no link on the row pointed at");
         const h1 = await other.evaluate((el) => [el.offsetHeight, el.cells[0].offsetWidth, el.querySelector(".cw-who > div").innerHTML]);
         assert.equal(h1[0], h0, `the row pointed at changed height: ${h0} → ${JSON.stringify(h1)}`);
+        // focus creates the link too, without changing the row height
+        const fid = await page.locator("table.cw tbody tr:not([data-card])").first().getAttribute("id");
+        const focused = page.locator(`[id="${fid}"]`);
+        const f0 = await focused.evaluate((el) => el.offsetHeight);
+        await focused.locator("a").first().focus();
+        assert.equal(await page.locator(`[id="${fid}"] .cw-card`).count(), 1, "no link on the focused row");
+        assert.equal(await focused.evaluate((el) => el.offsetHeight), f0, "the focused row changed height");
         assert.ok(before > 0);
+        // a live search finds GH on another page; its suggestion links there
+        await page.goto(`${base}${dir}contributors`, { waitUntil: "load" });
         await page.fill("#cw-q", GH.name);
-        const shown = await page.locator("table.cw tbody tr:not([hidden])").count();
-        assert.ok(shown >= 1 && shown <= 50);
-        assert.equal(await page.locator("table.cw tbody tr:not([hidden]) .cw-card").count(), shown, "a row the search narrowed to has no link");
+        await page.waitForSelector(".cw-hit a");
+        const ghLink = `.cw-hit a[href="?p=${pageOf(GH.id)}#${GH.id}"]`;
+        assert.equal(await page.locator(ghLink).count(), 1, "no cross-page link for the searched contributor");
         if (shots) await page.screenshot({ path: `${shots}/${ename}-${width}-${lang}-wall.png` });
+        // opening the row on that page exposes its card link, which opens the card
+        await page.goto(`${base}${dir}contributors?p=${pageOf(GH.id)}#${GH.id}`, { waitUntil: "load" });
         await page.click(`[id="${GH.id}"] .cw-card`);
         await page.waitForSelector(".cc-card[data-ready]");
         assert.match(page.url(), new RegExp(`/c/${GH.id}$`));
+        // the same search works with script off: the server renders the row
+        // (the card link itself is added by wall.js, so no-script stops at
+        // the row and its GitHub/X link)
+        const off = await browser.newContext({ viewport: { width, height: 800 }, javaScriptEnabled: false });
+        try {
+          const np = await off.newPage();
+          await np.goto(`${base}${dir}contributors`, { waitUntil: "load" });
+          await np.fill("#cw-q", GH.name);
+          await np.press("#cw-q", "Enter");
+          await np.waitForSelector(`[id="${GH.id}"]`);
+          assert.ok((await np.locator("table.cw tbody tr").count()) <= 100, "no-script search is unbounded");
+          assert.ok((await np.locator(`[id="${GH.id}"] .cw-who b`).textContent()).length > 0, "no-script search row has no name");
+        } finally { await off.close(); }
       } catch (e) {
         fails++;
         console.log(`FAIL ${name}: ${e.message.replace(/\s+/g, " ").slice(0, 400)}`);
