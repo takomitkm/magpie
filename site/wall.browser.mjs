@@ -12,7 +12,7 @@ import { createServer } from "node:http";
 import { readFile, mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import assert from "node:assert/strict";
-import { renderWall, searchIndex, PAGE, SEARCH_MAX, wallPages } from "./credits.mjs";
+import { renderWall, searchIndex, wallOrder, PAGE, SEARCH_MAX, wallPages } from "./credits.mjs";
 
 const { chromium, webkit } = createRequire(import.meta.url)("playwright");
 const pub = new URL("./public/", import.meta.url);
@@ -24,6 +24,9 @@ if (!replay) console.log("no replay.json: the replay's checks are left out");
 const index = searchIndex(data);
 const indexJSON = JSON.stringify(index);
 const pages = wallPages(data.people);
+// the exact rows each page should hold, in the wall's own order
+const order = wallOrder(data);
+const expectedIds = (n) => order.ids.slice((n - 1) * PAGE, n * PAGE);
 
 // A fixture's page, from the generated index, not from the old full DOM.
 const pageOf = (id) => (index.find((e) => e.id === id) || {}).p || 1;
@@ -97,6 +100,9 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         const bg = await page.$eval(`#${ROW} > td`, (td) => getComputedStyle(td).backgroundColor);
         const plain = await page.$eval("table.cw tbody tr:not(:target) > td", (td) => getComputedStyle(td).backgroundColor);
         assert.notEqual(bg, plain, "the linked row isn't highlighted");
+        // the row keeps its details: release links, a change list and a count
+        assert.ok((await page.locator(`#${ROW} td ul li a`).count()) >= 1, "row has no release links");
+        assert.ok((await page.locator(`#${ROW} .cw-who b`).textContent()).length > 0, "row has no name");
         if (shots) await page.screenshot({ path: `${shots}/${ename}-${width}-${lang}-anchor.png` });
 
         // --- initial page: bounded, paginated, finder visible ---
@@ -105,6 +111,8 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         assert.equal(await input.getAttribute("placeholder"), ph);
         const first = await rowsOf(page).count();
         assert.ok(first > 0 && first <= PAGE, `initial page has ${first} rows`);
+        const ids1 = await rowsOf(page).evaluateAll((rs) => rs.map((r) => r.id));
+        assert.deepEqual(ids1, expectedIds(1), "page 1 is not the wall's first slice");
         assert.equal(await page.locator(".cw-n").textContent(), "");
         assert.equal(await page.locator(".cw-nav").count(), 1, "no pagination navigation");
         assert.match(await page.locator(".cw-where").textContent(), /Page 1 of|第 1 页|1 \/ \d+ ページ|页码|ページ/);
@@ -120,14 +128,16 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           const second = await rowsOf(page).count();
           assert.ok(second > 0 && second <= PAGE, `page 2 has ${second} rows`);
           const ids2 = await rowsOf(page).evaluateAll((rs) => rs.map((r) => r.id));
-          assert.ok(!ids2.includes(ROW) || ROW_PAGE === 2, "page 2 holds a page-1-only row");
+          assert.deepEqual(ids2, expectedIds(2), "page 2 is not the wall's second slice");
           assert.equal(await page.locator('a.cw-pg[href="?p=1"]').count(), 1, "no previous-page link");
           const mid = Math.max(1, Math.floor(pages / 2));
           await page.goto(base + dir + `contributors?p=${mid}`, { waitUntil: "load" });
-          assert.ok((await rowsOf(page).count()) <= PAGE, "middle page is unbounded");
+          assert.deepEqual(await rowsOf(page).evaluateAll((rs) => rs.map((r) => r.id)), expectedIds(mid), "middle page is not its slice");
           await page.goto(base + dir + `contributors?p=${pages}`, { waitUntil: "load" });
           const last = await rowsOf(page).count();
           assert.ok(last > 0 && last <= PAGE, `last page has ${last} rows`);
+          assert.deepEqual(await rowsOf(page).evaluateAll((rs) => rs.map((r) => r.id)), expectedIds(pages), "last page is not the wall's last slice");
+          if (data.people.length % PAGE) assert.ok(last < PAGE, `last page is full: ${last}`);
           assert.equal(await page.locator('a.cw-pg[href="?p=' + (pages + 1) + '"]').count(), 0, "next link past the last page");
           // out-of-range and invalid pages clamp to a bounded page
           await page.goto(base + dir + `contributors?p=${pages + 10}`, { waitUntil: "load" });

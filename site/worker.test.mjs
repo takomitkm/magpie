@@ -782,6 +782,13 @@ test("contributors: worker search feedback, empty query, invalid pages and escap
       assert.ok((html.match(/<tr /g) || []).length <= PAGE, `?q=${q} is unbounded`);
       assert.ok(html.includes('class="cw-nav"'), `?q=${q} hid pagination`);
     }
+    // page 2 is the 20-row partial last page, and out-of-range clamps to it
+    for (const path of ["/docs/contributors?p=2", `/docs/contributors?p=${many.length}`]) {
+      const html = await get(path);
+      assert.equal((html.match(/<tr /g) || []).length, many.length - PAGE, `${path} is the partial last page`);
+      assert.ok(html.includes('id="gh100"'), `${path} has the last page's first row`);
+      assert.ok(!html.includes('id="gh0"'), `${path} has page 1's first row`);
+    }
     // a no-match search says so, not "the list isn't available"
     const none = await get("/docs/contributors?q=nobody-at-all");
     assert.ok(none.includes("No one matches that search."));
