@@ -2,7 +2,7 @@
 // one from yetone/magpie's own history, word for word.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { role, parse, parseBody, bodyRefs, commitRefs, credit, everyone, thanks, what, wall, renderWall, wallPage, wallPages, pageOf, wallNav, searchIndex, PAGE, SEARCH_MAX, logins, slug, anchors, PAGE_IDS, checkedX, avatar, replay, cards, deck, unlinked, authorKey } from "./credits.mjs";
+import { role, parse, parseBody, bodyRefs, commitRefs, credit, everyone, thanks, what, wall, renderWall, wallPage, wallPages, pageOf, wallNav, searchIndex, searchNorm, rowKeys, PAGE, SEARCH_MAX, logins, slug, anchors, PAGE_IDS, checkedX, avatar, replay, cards, deck, unlinked, authorKey } from "./credits.mjs";
 import { titleOf } from "./cards.js";
 import { authors, commitLogins, excluded, same, xAccounts, profiles, aliases, toLookUp, honoured, discordJoins, xOfLink, discordOfLink } from "./credits-cli.mjs";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync } from "node:fs";
@@ -1248,4 +1248,137 @@ test("the replay is drawn from its own data, not the page's rows", () => {
   const allIds = new Set();
   for (let pg = 1; pg <= wallPages(people); pg++) for (const id of rowsIn(renderWall({ people }, "en", { page: pg }))) allIds.add(id);
   for (const [, , id] of r.p) if (id) assert.ok(allIds.has(id), id);
+});
+
+// --- finder normalization, aliases, empty query and feedback ---
+// The finder's keys and queries share one normalization on both sides of the
+// page: NFKC, trim, any leading @ removed, lowercase. lower() stays only the
+// attribution key (it must not fold a full-width name or strip a real @).
+test("searchNorm folds case, whitespace, leading @ and compatibility characters", () => {
+  assert.equal(searchNorm("Bob"), "bob");
+  assert.equal(searchNorm("  BOB  "), "bob");
+  assert.equal(searchNorm("@Bob"), "bob");
+  assert.equal(searchNorm("@@@Bob"), "bob");
+  assert.equal(searchNorm("  @@  Bob  "), "bob");
+  assert.equal(searchNorm("＠Ｂｏｂ"), "bob");
+  assert.equal(searchNorm("Ｂｏｂ"), "bob"); // full-width name
+  assert.equal(searchNorm("ｆｉ"), "fi"); // NFKC ligature
+  assert.equal(searchNorm("  "), "");
+  assert.equal(searchNorm("@"), "");
+  assert.equal(searchNorm("@@"), "");
+  assert.equal(searchNorm("＠＠"), ""); // full-width @ normalizes to @, stripped
+  assert.equal(searchNorm("　"), ""); // full-width space
+  assert.equal(searchNorm(null), "");
+  assert.equal(searchNorm(undefined), "");
+  assert.equal(searchNorm("＠  Ｂｏｂ  "), "bob");
+});
+
+test("a server search matches a full-width, @-prefixed query and name", () => {
+  const people = [
+    { name: "Ｂｏｂ", github: "bob", releases: [{ v: "0.1.1", what: ["one"] }] },
+    { name: "Alice", github: "alice", releases: [{ v: "0.1.1", what: ["two"] }] },
+  ];
+  const data = { people };
+  for (const q of ["Bob", "  bob  ", "@BOB", "＠Ｂｏｂ", "  ＠＠Ｂｏｂ  "]) {
+    const g = wallPage(data, "en", { q });
+    assert.equal(g.total, 1, q);
+    assert.equal(g.rows.length, 1, q);
+  }
+  assert.deepEqual(rowKeys({ name: "Ａｌｉｃｅ" }, {}, null, null), ["alice"]);
+});
+
+test("server and browser normalization agree on aliases and edge cases", () => {
+  for (const s of ["Alice", "  ALICE  ", "@@Bob", "＠＠Ｂｏｂ", "  ＠Ｂｏｂ  ", "@", "@@", "　", "", "ｶｶﾞ", "カガ"]) {
+    assert.equal(searchNorm(s), finder.norm(s), JSON.stringify(s));
+  }
+  const idx = searchIndex({ people: [{ name: "Alice", github: "alice", releases: [] }], xAccounts: { alice: "＠Ａｌｉｃｅ_Ｘ" }, discordNames: { alice: ["Ａｌｉｃｅ_ＤＣ"] } });
+  assert.deepEqual(idx[0].k, ["alice", "alice_x", "alice_dc"]);
+});
+
+test("an empty-normalized query is an ordinary page, not all rows", () => {
+  const people = crowd(PAGE * 2);
+  for (const q of ["@", "@@", "   ", "\u3000", "＠＠", "  ＠  "]) {
+    const g = wallPage({ people }, "en", { q });
+    assert.equal(g.q, "", `q=${JSON.stringify(q)}`);
+    assert.equal(g.page, 1);
+    assert.equal(g.total, people.length);
+    assert.equal(rowsIn(renderWall({ people }, "en", { q })).length, PAGE);
+  }
+});
+
+test("a no-match search says so in every language, not 'list unavailable'", () => {
+  const people = crowd(10);
+  const expect = { en: "No one matches that search.", zh: "没有找到匹配的人。", ja: "一致する人はいません。" };
+  for (const [lang, msg] of Object.entries(expect)) {
+    const html = renderWall({ people }, lang, { q: "nobody-at-all" });
+    assert.match(html, /class="cw-wrap cw-empty"/);
+    assert.ok(html.includes(msg), lang);
+    assert.ok(!html.includes("The list isn't available right now."), lang);
+  }
+});
+
+test("a search above the cap keeps the total and reports truncation", () => {
+  const people = crowd(SEARCH_MAX + 5).map((p) => ({ ...p, github: p.name }));
+  const g = wallPage({ people }, "en", { q: "person-" });
+  assert.equal(g.found, SEARCH_MAX);
+  assert.equal(g.total, people.length);
+  const html = renderWall({ people }, "en", { q: "person-" });
+  assert.equal(rowsIn(html).length, SEARCH_MAX);
+  assert.ok(html.includes(`Showing the first ${SEARCH_MAX} matches`));
+  assert.ok(renderWall({ people }, "zh", { q: "person-" }).includes(`仅显示前 ${SEARCH_MAX} 条结果`));
+  assert.ok(renderWall({ people }, "ja", { q: "person-" }).includes(`最初の ${SEARCH_MAX} 件のみ表示`));
+});
+
+test("search-index alias keys cover GitHub, X and Discord, with correct pages", () => {
+  const people = crowd(PAGE + 2).map((p, i) => i === PAGE ? { ...p, github: "alias-gh" } : p);
+  const data = { people, xAccounts: { "alias-gh": "＠ＦｕｌｌＡｌｉａｓ" }, discordNames: { "alias-gh": ["DiscordName"] } };
+  const idx = searchIndex(data);
+  assert.equal(idx.length, people.length);
+  const hit = idx.find((e) => e.k.includes("alias-gh"));
+  assert.ok(hit);
+  assert.ok(hit.k.includes("alias-gh"));
+  assert.ok(hit.k.includes("fullalias"));
+  assert.ok(hit.k.includes("discordname"));
+  assert.equal(hit.p, 2);
+  assert.equal(idx[0].p, 1);
+  assert.equal(idx[PAGE].p, 2);
+});
+
+test("a query is escaped where it is rendered back into the finder", () => {
+  const html = renderWall({ people: crowd(3) }, "en", { q: '"><script>alert(1)</script>' });
+  assert.ok(!html.includes("<script>"));
+  assert.ok(html.includes("&lt;script&gt;"));
+  assert.ok(html.includes("&quot;"));
+});
+
+test("rowKeys uses the alias maps it is given instead of rebuilding them", () => {
+  // Both wallPage and searchIndex build the maps once; rowKeys must read
+  // from them. A map with a distinctive value proves it was consulted.
+  const xOf = new Map([["alice", ["FromGivenX"]]]);
+  const dOf = new Map([["alice", ["FromGivenD"]]]);
+  const keys = rowKeys({ name: "Alice", github: "alice" }, { xAccounts: { alice: "ignored-x" }, discordNames: { alice: "ignored-d" } }, xOf, dOf);
+  assert.deepEqual(keys, ["alice", "fromgivenx", "fromgivend"]);
+});
+
+test("searchIndex reads each alias source once, not once per person", () => {
+  // Object.entries triggers ownKeys; a per-person rebuild would read the
+  // sources once per contributor. This pins the fix: exactly one read each.
+  let xReads = 0, dReads = 0;
+  const xAccounts = new Proxy({}, { ownKeys() { xReads++; return []; } });
+  const discordNames = new Proxy({}, { ownKeys() { dReads++; return []; } });
+  const people = crowd(PAGE + 3);
+  const idx = searchIndex({ people, xAccounts, discordNames });
+  assert.equal(idx.length, people.length);
+  assert.equal(xReads, 1, `xAccounts read ${xReads} times`);
+  assert.equal(dReads, 1, `discordNames read ${dReads} times`);
+});
+
+test("searchIndex keeps all alias keys when reusing its maps", () => {
+  const people = crowd(PAGE + 1).map((p, i) => ({ ...p, github: i === 0 ? "person-00000" : undefined }));
+  const data = { people, xAccounts: { "person-00000": "XAlias" }, discordNames: { "person-00000": "DAlias" } };
+  const idx = searchIndex(data);
+  const first = idx.find((e) => e.k.includes("xalias"));
+  assert.ok(first);
+  assert.ok(first.k.includes("xalias"));
+  assert.ok(first.k.includes("dalias"));
 });

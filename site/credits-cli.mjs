@@ -8,11 +8,13 @@
 //     tag.
 //   node site/credits-cli.mjs wall [out]
 //     public/contributors.json (or out) from every tag's commits, and the
-//     contributors page's table in each language beside it
-//     (public/contributors/en.html, zh, ja), which worker.js puts into the
-//     page, and the replay's data (public/contributors/replay.json, read by
-//     public/contributors-replay.js). wrangler.jsonc's build runs it at each
-//     deploy. A commit of magpie-community/plugins counts when a version of
+//     contributors page's data beside it: the finder's whole-list search
+//     index (public/contributors/search.json, read by public/wall.js), the
+//     replay's data (public/contributors/replay.json, read by
+//     public/contributors-replay.js), each person's card and the deck.
+//     worker.js renders one bounded page of the wall per request, so no
+//     per-language full-list HTML tables are written. wrangler.jsonc's build
+//     runs it at each deploy. A commit of magpie-community/plugins counts when a version of
 //     a package it changed was published (pluginCommits); the CLI keeps a
 //     bare clone of it in .cache/plugins.git; when that can't be read, magpie's
 //     own history still goes out. An X credit links to its account only

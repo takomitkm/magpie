@@ -71,6 +71,14 @@ const DIGITED = /^[A-Za-z]{3,}\d{2,}$/;
 
 const lower = (s) => s.toLowerCase();
 
+// The finder's normalization, shared by every name/alias the index holds and
+// every query the server handles. A contributor's name/alias and a query go
+// through the same steps so "＠Ｂｏｂ", "  @bob " and "bob" all find each
+// other: NFKC, trim, any run of leading @ removed, lowercase (wall.js's norm
+// does the same). lower() above stays the attribution key's lowercase, which
+// must not fold compatibility characters or strip an @ from a real name.
+export const searchNorm = (s) => String(s == null ? "" : s).normalize("NFKC").trim().replace(/^@+/, "").trim().toLowerCase();
+
 // a word next to an issue number or another credit that may be a person
 function handle(w) {
   if (STOP.has(lower(w))) return false;
@@ -557,9 +565,9 @@ export function what(subject) {
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const WORDS = {
-  en: { name: "Who", led: "What came of it, newest first", more: (n) => `${n} more`, none: "The list isn't available right now.", find: "Find a name", one: "1 person", many: "{n} people", count: (n) => (n === 1 ? "1 change" : `${n} changes`), pages: "Pages", prev: "Previous page", next: "Next page", of: (p, n) => `Page ${p} of ${n}` },
-  zh: { name: "谁", led: "带来的改动，新的在前", more: (n) => `还有 ${n} 项`, none: "名单暂时无法显示。", find: "查找名字", one: "1 人", many: "{n} 人", count: (n) => `${n} 项改动`, pages: "页码", prev: "上一页", next: "下一页", of: (p, n) => `第 ${p} 页，共 ${n} 页` },
-  ja: { name: "誰が", led: "そこから生まれた変更（新しい順）", more: (n) => `ほか ${n} 件`, none: "一覧は今は表示できません。", find: "名前で探す", one: "1 人", many: "{n} 人", count: (n) => `${n} 件の変更`, pages: "ページ", prev: "前のページ", next: "次のページ", of: (p, n) => `${p} / ${n} ページ` },
+  en: { name: "Who", led: "What came of it, newest first", more: (n) => `${n} more`, none: "The list isn't available right now.", nomatch: "No one matches that search.", found: (n) => `Found ${n}`, capped: (n) => `Showing the first ${n} matches`, find: "Find a name", one: "1 person", many: "{n} people", count: (n) => (n === 1 ? "1 change" : `${n} changes`), pages: "Pages", prev: "Previous page", next: "Next page", of: (p, n) => `Page ${p} of ${n}` },
+  zh: { name: "谁", led: "带来的改动，新的在前", more: (n) => `还有 ${n} 项`, none: "名单暂时无法显示。", nomatch: "没有找到匹配的人。", found: (n) => `找到 ${n} 人`, capped: (n) => `仅显示前 ${n} 条结果`, find: "查找名字", one: "1 人", many: "{n} 人", count: (n) => `${n} 项改动`, pages: "页码", prev: "上一页", next: "下一页", of: (p, n) => `第 ${p} 页，共 ${n} 页` },
+  ja: { name: "誰が", led: "そこから生まれた変更（新しい順）", more: (n) => `ほか ${n} 件`, none: "一覧は今は表示できません。", nomatch: "一致する人はいません。", found: (n) => `${n} 人見つかりました`, capped: (n) => `最初の ${n} 件のみ表示`, find: "名前で探す", one: "1 人", many: "{n} 人", count: (n) => `${n} 件の変更`, pages: "ページ", prev: "前のページ", next: "次のページ", of: (p, n) => `${p} / ${n} ページ` },
 };
 const SHOWN = 3;
 const PART = 40;
@@ -689,7 +697,7 @@ export function wallOrder(data) {
 // the maps wallPage builds once (build here if not given).
 export function rowKeys(p, data, xOf, dOf) {
   const keys = [];
-  const push = (k) => { if (k && !keys.includes(lower(k))) keys.push(lower(k)); };
+  const push = (k) => { const n = searchNorm(k); if (n && !keys.includes(n)) keys.push(n); };
   push(p.name);
   const x = xOf || new Map(Object.entries((data && data.xAccounts) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
   const d = dOf || new Map(Object.entries((data && data.discordNames) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
@@ -732,11 +740,11 @@ export function wallPage(data, lang, { page = 1, perPage = PAGE, q = "" } = {}) 
     return `<tr id="${esc(ids[i])}"${also.length ? ` data-k="${esc(also.join(" "))}"` : ""}><td><div class="cw-who">${pic}<div><b>${name}</b>${tally}${title ? `<br><span class="cw-t">${esc(title)}</span>` : ""}${via}</div></div></td><td><ul>${head}</ul>${more}</td></tr>`;
   };
   const qn = String(q || "").trim();
-  if (qn) {
+  const want = searchNorm(qn);
+  if (qn && want) {
     // A search: rows that match anywhere in the whole list, capped at
     // SEARCH_MAX so the DOM stays bounded however many match. The keys are
-    // built once, not per person, so a search stays cheap.
-    const want = qn.normalize("NFKC").toLowerCase().replace(/^@+/, "");
+    // built once here, with the two alias maps wallPage made once above.
     const keys = people.map((p) => rowKeys(p, data, xOf, dOf));
     const hit = [];
     let total = 0;
@@ -745,8 +753,10 @@ export function wallPage(data, lang, { page = 1, perPage = PAGE, q = "" } = {}) 
       total++;
       if (hit.length < SEARCH_MAX) hit.push(i);
     }
-    return { rows: hit.map((i) => row(people[i], i)), ids: null, page: 1, pages: 1, q: qn, found: hit.length, total, perPage, slice: hit.map((i) => people[i]) };
+    return { rows: hit.map((i) => row(people[i], i)), ids: null, page: 1, pages: 1, q: qn, want, found: hit.length, total, perPage, slice: hit.map((i) => people[i]) };
   }
+  // A raw ?q= that normalizes to nothing ("@", "@@", full-width spaces) is
+  // an ordinary empty search: show page 1 of the whole list, not every row.
   const pages = wallPages(people, perPage);
   const pg = pageOf(page, pages);
   const from = (pg - 1) * perPage;
@@ -781,7 +791,11 @@ export function wallNav(w, page, pages) {
 // the DOM.
 export function searchIndex(data, perPage = PAGE) {
   const { people, ids } = wallOrder(data);
-  return people.map((p, i) => ({ id: ids[i], name: p.name, k: rowKeys(p, data), p: Math.floor(i / perPage) + 1 })).filter((e) => e.k.length);
+  // rowKeys otherwise builds both alias maps for every person; build them
+  // once and reuse them, as wallPage does.
+  const xOf = new Map(Object.entries((data && data.xAccounts) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
+  const dOf = new Map(Object.entries((data && data.discordNames) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
+  return people.map((p, i) => ({ id: ids[i], name: p.name, k: rowKeys(p, data, xOf, dOf), p: Math.floor(i / perPage) + 1 })).filter((e) => e.k.length);
 }
 
 export function renderWall(data, lang, opts = {}) {
@@ -805,14 +819,24 @@ export function renderWall(data, lang, opts = {}) {
     const head = i ? "" : `<thead><tr><th>${esc(w.name)}</th><th>${esc(w.led)}</th></tr></thead>`;
     parts.push(`<div class="cw-part" style="--h:${h}px"><table class="cw"><colgroup><col class="cw-c1"><col></colgroup>${head}<tbody>${g.rows.slice(i, i + PART).join("")}</tbody></table></div>`);
   }
+  const searched = !!g.q;
+  const empty = searched ? esc(w.nomatch) : esc(w.none);
   const table = g.rows.length
     ? `<div class="table-wrap cw-wrap" data-no-record>${parts.join("")}</div>`
-    : `<div class="cw-wrap cw-empty" data-no-record><p>${esc(w.none)}</p></div>`;
+    : `<div class="cw-wrap cw-empty" data-no-record><p>${empty}</p></div>`;
   // A search keeps the finder's value so the page it lands on shows it; a
   // page keeps the finder empty (wall.js fills it from ?p= and ?q=).
   const value = g.q ? esc(g.q) : "";
-  const find = `<form class="cw-find" method="get" action="" role="search"><input id="cw-q" type="search" name="q" value="${value}" placeholder="${esc(w.find)}" aria-label="${esc(w.find)}" autocomplete="off" autocapitalize="off" spellcheck="false"><span class="cw-n" aria-live="polite"></span></form>`;
-  const nav = g.q ? "" : wallNav(w, g.page, g.pages);
+  // The count lives in the existing aria-live status, so a screen reader
+  // hears a no-match, a hit count, or the SEARCH_MAX cap. Preserve total.
+  let status = "";
+  if (searched) {
+    status = g.total > SEARCH_MAX
+      ? `${esc(w.found(g.total))} — ${esc(w.capped(SEARCH_MAX))}`
+      : esc(w.found(g.total));
+  }
+  const find = `<form class="cw-find" method="get" action="" role="search"><input id="cw-q" type="search" name="q" value="${value}" placeholder="${esc(w.find)}" aria-label="${esc(w.find)}" autocomplete="off" autocapitalize="off" spellcheck="false"><span class="cw-n" aria-live="polite">${status}</span></form>`;
+  const nav = searched ? "" : wallNav(w, g.page, g.pages);
   return `${find}${table}${nav}`;
 }
 
