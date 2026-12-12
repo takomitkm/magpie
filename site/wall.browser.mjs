@@ -106,6 +106,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         if (shots) await page.screenshot({ path: `${shots}/${ename}-${width}-${lang}-anchor.png` });
 
         // --- initial page: bounded, paginated, finder visible ---
+        await page.goto(base + dir + "contributors", { waitUntil: "load" });
         const input = page.locator("#cw-q");
         assert.equal(await input.isVisible(), true, "the field is hidden");
         assert.equal(await input.getAttribute("placeholder"), ph);
@@ -304,7 +305,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         if (shots) await p2.screenshot({ path: `${shots}/${ename}-${width}-${lang}-noscript.png` });
         // pagination is an ordinary link
         await p2.click('a.cw-pg[href="?p=2"]');
-        assert.match(p2.url(), /\?p=2$/);
+        await p2.waitForURL(/\?p=2$/);
         assert.ok((await rowsOf(p2).count()) <= PAGE, "no-script page 2 is unbounded");
         // the finder submits a GET search, rendered by the server
         await p2.goto(base + dir + "contributors", { waitUntil: "load" });
