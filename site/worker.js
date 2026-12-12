@@ -91,6 +91,7 @@ import { api as groupAPI, page as groupPage, prune as pruneGroups } from "./grou
 import { api as libraryAPI, page as libraryPage, prune as pruneLibrary } from "./libshares.js";
 import { api as liveAPI, ShareLive } from "./live.js";
 import { page as cardPage, ogImage as cardPicture, deckPage } from "./cards.js";
+import { renderWall, PAGE } from "./credits.mjs";
 
 // each shared page's data and room (live.js)
 export { ShareLive };
@@ -483,19 +484,28 @@ export async function relay(req, url) {
 const WEB_ANALYTICS = `<script>if(!(navigator.doNotTrack=="1"||window.doNotTrack=="1"||navigator.globalPrivacyControl)){!function(t,e){var o,n,p,r;e.__SV||(window.posthog&&window.posthog.__loaded)||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+" (stub)"},o="capture register unregister opt_out_capturing opt_in_capturing has_opted_out_capturing set_config".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);posthog.init("${POSTHOG_KEY}",{api_host:location.origin+"/r",ui_host:"https://us.posthog.com",persistence:"localStorage",person_profiles:"identified_only",capture_pageview:true,capture_pageleave:true,autocapture:true,enable_heatmaps:true,capture_dead_clicks:true,capture_exceptions:true,capture_performance:{web_vitals:true,network_timing:true},session_recording:{maskAllInputs:true,blockSelector:"[data-no-record]"},disable_surveys:true,respect_dnt:true})}</script>`;
 const BEACON = WEB_ANALYTICS;
 
-// The contributors page: its #wall gets the table credits-cli.mjs rendered
-// for that language at deploy. Without it (a deploy that couldn't build
-// it) the page keeps the line it is written with.
+// The contributors page: its #wall gets a page of the list, rendered from
+// contributors.json (credits-cli.mjs wall) at request time. ?p=N shows one
+// page of PAGE rows (bounded, so the DOM stays small however long the list
+// grows); ?q= shows a search across the whole list (capped). Both work with
+// no script: the page links are <a href="?p=N"> and the finder is a GET
+// form. Without contributors.json (a deploy that couldn't build it) the
+// page keeps the line it is written with.
 const WALL_PAGE = /^\/docs\/(?:(zh|ja)\/)?contributors(?:\.html)?$/;
 export async function withWall(res, env, url) {
   const m = url.pathname.match(WALL_PAGE);
   if (!m || !res.ok || !(res.headers.get("Content-Type") || "").startsWith("text/html")) return res;
-  let table = "";
+  let data = null;
   try {
-    const got = await env.ASSETS.fetch(new Request(new URL(`/contributors/${m[1] || "en"}.html`, url)));
-    if (got.ok) table = await got.text();
+    const got = await env.ASSETS.fetch(new Request(new URL("/contributors.json", url)));
+    if (got.ok) { const d = await got.json(); if (Array.isArray(d.people) && d.people.length) data = d; }
   } catch {}
-  if (!table.includes("<table")) return res;
+  if (!data) return res;
+  const lang = m[1] || "en";
+  const p = url.searchParams.get("p");
+  const q = url.searchParams.get("q") || "";
+  const table = renderWall(data, lang, { page: p ? Number(p) : 1, q });
+  if (!table.includes("<table") && !table.includes("cw-empty")) return res;
   return new HTMLRewriter().on("#wall", { element: (el) => el.setInnerContent(table, { html: true }) }).transform(res);
 }
 

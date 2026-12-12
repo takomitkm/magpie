@@ -557,12 +557,17 @@ export function what(subject) {
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const WORDS = {
-  en: { name: "Who", led: "What came of it, newest first", more: (n) => `${n} more`, none: "The list isn't available right now.", find: "Find a name", one: "1 person", many: "{n} people", count: (n) => (n === 1 ? "1 change" : `${n} changes`) },
-  zh: { name: "谁", led: "带来的改动，新的在前", more: (n) => `还有 ${n} 项`, none: "名单暂时无法显示。", find: "查找名字", one: "1 人", many: "{n} 人", count: (n) => `${n} 项改动` },
-  ja: { name: "誰が", led: "そこから生まれた変更（新しい順）", more: (n) => `ほか ${n} 件`, none: "一覧は今は表示できません。", find: "名前で探す", one: "1 人", many: "{n} 人", count: (n) => `${n} 件の変更` },
+  en: { name: "Who", led: "What came of it, newest first", more: (n) => `${n} more`, none: "The list isn't available right now.", find: "Find a name", one: "1 person", many: "{n} people", count: (n) => (n === 1 ? "1 change" : `${n} changes`), pages: "Pages", prev: "Previous page", next: "Next page", of: (p, n) => `Page ${p} of ${n}` },
+  zh: { name: "谁", led: "带来的改动，新的在前", more: (n) => `还有 ${n} 项`, none: "名单暂时无法显示。", find: "查找名字", one: "1 人", many: "{n} 人", count: (n) => `${n} 项改动`, pages: "页码", prev: "上一页", next: "下一页", of: (p, n) => `第 ${p} 页，共 ${n} 页` },
+  ja: { name: "誰が", led: "そこから生まれた変更（新しい順）", more: (n) => `ほか ${n} 件`, none: "一覧は今は表示できません。", find: "名前で探す", one: "1 人", many: "{n} 人", count: (n) => `${n} 件の変更`, pages: "ページ", prev: "前のページ", next: "次のページ", of: (p, n) => `${p} / ${n} ページ` },
 };
 const SHOWN = 3;
 const PART = 40;
+// How many rows one page of the wall shows. The DOM must stay bounded as
+// the contributor list grows, so the server renders only a page at a time
+// (worker.js withWall, ?p=N), and a search renders at most SEARCH_MAX rows.
+export const PAGE = 100;
+export const SEARCH_MAX = 100;
 const RELEASE = (v) => `https://github.com/yetone/magpie-releases/releases/tag/v${encodeURIComponent(v)}`;
 
 // A plugin's release, "zcode@0.1.74": its folder under the plugins
@@ -652,22 +657,59 @@ export function count(p) {
   return (p.releases || []).reduce((s, r) => s + (r.what || []).length, 0);
 }
 
-export function renderWall(data, lang) {
-  const w = WORDS[lang] || WORDS.en;
+// The number of pages a list of people needs at perPage rows.
+export function wallPages(people, perPage = PAGE) {
+  const n = Array.isArray(people) ? people.length : 0;
+  return Math.max(1, Math.ceil(n / perPage));
+}
+
+// The page the list is on, from a ?p= value; out-of-range and non-numbers
+// land on page 1. pages is the page count.
+export function pageOf(p, pages) {
+  const n = Math.floor(Number(p));
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, Math.max(1, pages)) : 1;
+}
+
+// The sorted list the wall shows, most changes first, with each person's
+// row id (anchors) and count. contributors.json's order breaks a tie, so a
+// row keeps its place while the list grows.
+export function wallOrder(data) {
   const given = data && Array.isArray(data.people) ? data.people : [];
-  if (!given.length) return `<p>${esc(w.none)}</p>`;
-  const xOf = new Map(Object.entries((data && data.xAccounts) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
-  const dOf = new Map(Object.entries((data && data.discordNames) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
   const idOf = anchors(given);
   const order = given.map((p, i) => ({ i, n: count(p) })).sort((a, b) => b.n - a.n || a.i - b.i);
-  const people = order.map((o) => given[o.i]);
-  const ids = order.map((o) => idOf[o.i]);
+  return {
+    people: order.map((o) => given[o.i]),
+    ids: order.map((o) => idOf[o.i]),
+    counts: order.map((o) => o.n),
+  };
+}
+
+// How the finder finds a row: its name, GitHub login, X account and Discord
+// names, as in wall.js. A ?q= search matches any of these. xOf and dOf are
+// the maps wallPage builds once (build here if not given).
+export function rowKeys(p, data, xOf, dOf) {
+  const keys = [];
+  const push = (k) => { if (k && !keys.includes(lower(k))) keys.push(lower(k)); };
+  push(p.name);
+  const x = xOf || new Map(Object.entries((data && data.xAccounts) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
+  const d = dOf || new Map(Object.entries((data && data.discordNames) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
+  for (const k of [p.github, ...((p.github && x.get(lower(p.github))) || []), ...((p.github && d.get(lower(p.github))) || [])]) push(k);
+  return keys;
+}
+
+// A page's rows, or a search's. Returns { rows, ids, page, pages, q, found,
+// total, perPage }. The rows are HTML; a search's come from every page.
+export function wallPage(data, lang, { page = 1, perPage = PAGE, q = "" } = {}) {
+  const w = WORDS[lang] || WORDS.en;
+  const { people, ids, counts } = wallOrder(data);
   const plugins = (data && data.plugins) || {};
+  const xOf = new Map(Object.entries((data && data.xAccounts) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
+  const dOf = new Map(Object.entries((data && data.discordNames) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
   const line = (r) => { const k = mark(r.v, plugins); return r.what.map((t) => `<li><a href="${esc(k.href)}"><code>${esc(k.text)}</code></a> ${esc(t)}</li>`).join(""); };
-  const rows = people.map((p, i) => {
+  const row = (p, i) => {
     const href = p.github ? `https://github.com/${encodeURIComponent(p.github)}` : p.x ? `https://x.com/${encodeURIComponent(p.x)}` : "";
     const name = href ? `<a href="${href}">${esc(p.name)}</a>` : esc(p.name);
-    const n = order[i].n;
+    const n = counts[i];
     const tally = n ? ` <span class="cw-count" title="${esc(w.count(n))}">${n}</span>` : "";
     const via = (p.via || []).length ? `<br><span class="cw-via">${p.via.map(esc).join(" · ")}</span>` : "";
     const also = [];
@@ -688,25 +730,90 @@ export function renderWall(data, lang) {
     const rest = items.slice(SHOWN);
     const more = rest.length ? `<details><summary>${esc(w.more(rest.length))}</summary><ul>${rest.map(line).join("")}</ul></details>` : "";
     return `<tr id="${esc(ids[i])}"${also.length ? ` data-k="${esc(also.join(" "))}"` : ""}><td><div class="cw-who">${pic}<div><b>${name}</b>${tally}${title ? `<br><span class="cw-t">${esc(title)}</span>` : ""}${via}</div></div></td><td><ul>${head}</ul>${more}</td></tr>`;
-  });
-  // The rows go in parts of PART, each its own table (same columns, fixed
-  // layout) under content-visibility: auto, so the browser lays out, paints
-  // and watches (each lazy picture) only the parts near the screen. One
-  // table of ~47,000 elements was walked on every frame the replay above it
-  // drew, which held it at half speed. A part's size until it is drawn is
-  // guessed from its rows (--h, at a desktop's width; docs.css).
+  };
+  const qn = String(q || "").trim();
+  if (qn) {
+    // A search: rows that match anywhere in the whole list, capped at
+    // SEARCH_MAX so the DOM stays bounded however many match. The keys are
+    // built once, not per person, so a search stays cheap.
+    const want = qn.normalize("NFKC").toLowerCase().replace(/^@+/, "");
+    const keys = people.map((p) => rowKeys(p, data, xOf, dOf));
+    const hit = [];
+    let total = 0;
+    for (let i = 0; i < people.length; i++) {
+      if (!keys[i].some((k) => k.includes(want))) continue;
+      total++;
+      if (hit.length < SEARCH_MAX) hit.push(i);
+    }
+    return { rows: hit.map((i) => row(people[i], i)), ids: null, page: 1, pages: 1, q: qn, found: hit.length, total, perPage, slice: hit.map((i) => people[i]) };
+  }
+  const pages = wallPages(people, perPage);
+  const pg = pageOf(page, pages);
+  const from = (pg - 1) * perPage;
+  const slice = people.slice(from, from + perPage);
+  return { rows: slice.map((p, i) => row(p, from + i)), ids: ids.slice(from, from + perPage), page: pg, pages, q: "", found: slice.length, total: people.length, perPage, slice };
+}
+
+// The pagination's links, and the page it is on. One page of 100 keeps the
+// wall's DOM small; the links are ordinary <a href="?p=N"> so they work
+// with no script (worker.js picks the page from the URL).
+export function wallNav(w, page, pages) {
+  if (pages <= 1) return "";
+  const p = (n, label, title) => `<a class="cw-pg" href="?p=${n}"${title ? ` aria-label="${esc(title)}"` : ""}>${label}</a>`;
+  let links = "";
+  if (page > 1) links += p(page - 1, "‹", w.prev);
+  const first = Math.max(1, page - 3), last = Math.min(pages, first + 6);
+  if (first > 1) links += p(1, "1");
+  if (first > 2) links += `<span class="cw-ell">…</span>`;
+  for (let n = first; n <= last; n++) {
+    if (n === page) links += `<span class="cw-pg cw-on" aria-current="page">${n}</span>`;
+    else links += p(n, String(n));
+  }
+  if (last < pages) links += `<span class="cw-ell">…</span>`;
+  if (last < pages) links += p(pages, String(pages));
+  if (page < pages) links += p(page + 1, "›", w.next);
+  return `<nav class="cw-nav" aria-label="${esc(w.pages)}"><span class="cw-where">${esc(w.of(page, pages))}</span>${links}</nav>`;
+}
+
+// The client-side search index, read by public/wall.js: every person with
+// the keys the finder matches (name, login, X, Discord) and the page their
+// row is on. A search can find someone on another page without all rows in
+// the DOM.
+export function searchIndex(data, perPage = PAGE) {
+  const { people, ids } = wallOrder(data);
+  return people.map((p, i) => ({ id: ids[i], name: p.name, k: rowKeys(p, data), p: Math.floor(i / perPage) + 1 })).filter((e) => e.k.length);
+}
+
+export function renderWall(data, lang, opts = {}) {
+  const w = WORDS[lang] || WORDS.en;
+  const given = data && Array.isArray(data.people) ? data.people : [];
+  if (!given.length) return `<p>${esc(w.none)}</p>`;
+  const g = wallPage(data, lang, opts);
+  // The page's rows go in parts of PART, each its own table under
+  // content-visibility: auto (docs.css), so a part off screen keeps the
+  // size it had when last drawn. The whole page is bounded (PAGE rows), so
+  // the DOM stays small however long the list grows, and the parts keep the
+  // browser from laying out (or the replay from walking) more than a part
+  // or two at a time.
   const parts = [];
-  for (let i = 0; i < rows.length; i += PART) {
+  for (let i = 0; i < g.rows.length; i += PART) {
     let h = 0;
-    for (const p of people.slice(i, i + PART)) {
+    for (const p of (g.slice || []).slice(i, i + PART)) {
       const n = count(p);
       h += 24 + Math.max(58, Math.min(n, SHOWN) * 46 + (n > SHOWN ? 22 : 0));
     }
     const head = i ? "" : `<thead><tr><th>${esc(w.name)}</th><th>${esc(w.led)}</th></tr></thead>`;
-    parts.push(`<div class="cw-part" style="--h:${h}px"><table class="cw"><colgroup><col class="cw-c1"><col></colgroup>${head}<tbody>${rows.slice(i, i + PART).join("")}</tbody></table></div>`);
+    parts.push(`<div class="cw-part" style="--h:${h}px"><table class="cw"><colgroup><col class="cw-c1"><col></colgroup>${head}<tbody>${g.rows.slice(i, i + PART).join("")}</tbody></table></div>`);
   }
-  const find = `<div class="cw-find" hidden data-one="${esc(w.one)}" data-many="${esc(w.many)}"><input id="cw-q" type="search" placeholder="${esc(w.find)}" aria-label="${esc(w.find)}" autocomplete="off" autocapitalize="off" spellcheck="false"><span class="cw-n" aria-live="polite"></span></div>`;
-  return `${find}<div class="table-wrap cw-wrap" data-no-record>${parts.join("")}</div>`;
+  const table = g.rows.length
+    ? `<div class="table-wrap cw-wrap" data-no-record>${parts.join("")}</div>`
+    : `<div class="cw-wrap cw-empty" data-no-record><p>${esc(w.none)}</p></div>`;
+  // A search keeps the finder's value so the page it lands on shows it; a
+  // page keeps the finder empty (wall.js fills it from ?p= and ?q=).
+  const value = g.q ? esc(g.q) : "";
+  const find = `<form class="cw-find" method="get" action="" role="search"><input id="cw-q" type="search" name="q" value="${value}" placeholder="${esc(w.find)}" aria-label="${esc(w.find)}" autocomplete="off" autocapitalize="off" spellcheck="false"><span class="cw-n" aria-live="polite"></span></form>`;
+  const nav = g.q ? "" : wallNav(w, g.page, g.pages);
+  return `${find}${table}${nav}`;
 }
 
 const vnum = (v) => String(v).split(".").map((x) => parseInt(x, 10) || 0);

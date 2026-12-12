@@ -674,20 +674,21 @@ class FakeRewriter {
   }
 }
 
-test("contributors: each language's page gets its own table, and keeps its line without one", async () => {
+test("contributors: each language's page gets a bounded page, and search, and keeps its line without data", async () => {
   const { readFileSync } = await import("node:fs");
-  const { renderWall } = await import("./credits.mjs");
-  const data = { people: [{ name: "packinggoodsllc_07668", via: ["Discord"], releases: [{ v: "0.1.2581", what: ["a contributors page"] }] }] };
+  const { PAGE } = await import("./credits.mjs");
+  // more people than a page, so pagination has to bound the DOM
+  const many = Array.from({ length: PAGE + 37 }, (_, i) => ({ name: `person${i}`, via: ["Discord"], releases: [{ v: "0.1.2581", what: ["a contributors page"] }] }));
+  const data = { people: many };
   const page = (p) => new URL(`./public${p}.html`, import.meta.url);
-  let fragments = true;
+  let hasData = true;
   const asked = [];
   const env = {
     ASSETS: {
       fetch: async (r) => {
         const p = new URL(r.url).pathname.replace(/\.html$/, "");
         asked.push(p);
-        const m = p.match(/^\/contributors\/(en|zh|ja)$/);
-        if (m) return fragments ? new Response(renderWall(data, m[1]), { headers: { "Content-Type": "text/html" } }) : new Response("nf", { status: 404 });
+        if (p === "/contributors.json") return hasData ? new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json" } }) : new Response("nf", { status: 404 });
         try { return new Response(readFileSync(page(p), "utf8"), { headers: { "Content-Type": "text/html; charset=utf-8" } }); } catch { return new Response("nf", { status: 404 }); }
       },
     },
@@ -698,23 +699,36 @@ test("contributors: each language's page gets its own table, and keeps its line 
     const get = async (path) => (await worker.fetch(new Request(`https://usemagpie.ai${path}`, { headers: { Cookie: "lang=en" } }), env, ctx)).text();
     for (const [path, lang, head] of [["/docs/contributors", "en", "What came of it"], ["/docs/zh/contributors", "zh", "带来的改动"], ["/docs/ja/contributors.html", "ja", "そこから生まれた"]]) {
       const html = await get(path);
-      assert.match(html, /<div id="wall"><div class="cw-find" hidden [^>]*><input id="cw-q" [^>]*><span class="cw-n" aria-live="polite"><\/span><\/div><div class="table-wrap cw-wrap" data-no-record><div class="cw-part" style="--h:\d+px"><table class="cw"><colgroup><col class="cw-c1"><col><\/colgroup><thead>/, path);
+      // the finder is a GET form, the first page bounded, the nav present
+      assert.match(html, /<div id="wall"><form class="cw-find" method="get" action="" role="search"><input id="cw-q" type="search" name="q" value="" /, path);
+      assert.match(html, /<div class="table-wrap cw-wrap" data-no-record><div class="cw-part" style="--h:\d+px"><table class="cw"><colgroup><col class="cw-c1"><col><\/colgroup><thead>/, path);
+      // the page has only its PAGE rows, not all of them
+      assert.ok((html.match(/<tr id="person/g) || []).length <= PAGE, `${path} bounds the rows`);
+      assert.ok(html.includes('class="cw-nav"'), `${path} has pagination`);
       // the table and the replay stay out of session recordings
       assert.ok(html.includes('<div id="replay" class="replay" data-no-record hidden>'), path);
       assert.ok(html.includes('blockSelector:"[data-no-record]"'), path);
-      // the finder's script, and the row a link lands on
+      // the finder's script, and a row
       assert.ok(html.includes('<script src="/wall.js"></script>'), `${path} loads the finder`);
-      assert.ok(html.includes('<tr id="packinggoodsllc_07668">'), path);
+      assert.ok(html.includes("person0"), path);
       assert.ok(html.includes(head), `${path} has the ${lang} table`);
-      assert.ok(html.includes("packinggoodsllc_07668") && html.includes("v0.1.2581"), path);
       assert.match(html, /posthog\.init\(/, `${path} keeps the analytics`);
       assert.doesNotMatch(html, /cloudflareinsights/, `${path} leaves Cloudflare's beacon to Cloudflare`);
     }
-    fragments = false;
+    // ?p=2 shows the second page's rows, not the first page's
+    const p2 = await get("/docs/contributors?p=2");
+    assert.ok(p2.includes("person100"), "page 2 has its first row");
+    assert.ok(!p2.includes("person0"), "page 2 doesn't have page 1's rows");
+    // ?q= searches the whole list and renders the matches (bounded)
+    const q = await get("/docs/contributors?q=person10");
+    assert.ok(q.includes("person10"), "search finds a match");
+    assert.ok(!q.includes('class="cw-nav"'), "a search shows no page nav");
+    assert.ok(q.includes('value="person10"'), "the finder keeps the query");
+    hasData = false;
     const bare = await get("/docs/zh/contributors");
     assert.ok(!bare.includes('<table class="cw">'));
     assert.match(bare, /<div id="wall"><p>名单在每次部署网站时/);
-    // no other page asks for a table
+    // no other page asks for contributors data
     asked.length = 0;
     await get("/docs/start");
     assert.deepEqual(asked, ["/docs/start"]);

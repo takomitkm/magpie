@@ -2,7 +2,7 @@
 // one from yetone/magpie's own history, word for word.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { role, parse, parseBody, bodyRefs, commitRefs, credit, everyone, thanks, what, wall, renderWall, logins, slug, anchors, PAGE_IDS, checkedX, avatar, replay, cards, deck, unlinked, authorKey } from "./credits.mjs";
+import { role, parse, parseBody, bodyRefs, commitRefs, credit, everyone, thanks, what, wall, renderWall, wallPage, wallPages, pageOf, wallNav, searchIndex, PAGE, SEARCH_MAX, logins, slug, anchors, PAGE_IDS, checkedX, avatar, replay, cards, deck, unlinked, authorKey } from "./credits.mjs";
 import { titleOf } from "./cards.js";
 import { authors, commitLogins, excluded, same, xAccounts, profiles, aliases, toLookUp, honoured, discordJoins, xOfLink, discordOfLink } from "./credits-cli.mjs";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync } from "node:fs";
@@ -766,11 +766,10 @@ test("the list carries its finder and each row's id, in each language", () => {
       { name: "Benjie Zhou", via: ["GitHub"], github: "bjz", releases: [{ v: "0.1.5001", what: ["w"] }] },
     ],
   };
-  for (const [lang, ph, many] of [["en", "Find a name", "{n} people"], ["zh", "查找名字", "{n} 人"], ["ja", "名前で探す", "{n} 人"]]) {
+  for (const [lang, ph] of [["en", "Find a name"], ["zh", "查找名字"], ["ja", "名前で探す"]]) {
     const html = renderWall(data, lang);
-    // hidden until the script shows it: with script off the list is whole
-    assert.ok(html.startsWith(`<div class="cw-find" hidden data-one="`), lang);
-    assert.ok(html.includes(`data-many="${many}"><input id="cw-q" type="search" placeholder="${ph}"`), lang);
+    // the finder is a GET form, so a search works with no script
+    assert.ok(html.startsWith(`<form class="cw-find" method="get" action="" role="search"><input id="cw-q" type="search" name="q" value="" placeholder="${ph}"`), lang);
     assert.match(html, /<tr id="lijiho96940561"><td><div class="cw-who"><span class="cw-av" aria-hidden="true">L<\/span><div><b>lijiho96940561<\/b>/);
     // what else finds a row: its login when that isn't its name, its X account
     assert.match(html, /<tr id="lemonawa" data-k="reallemonawa">/);
@@ -1090,4 +1089,163 @@ test("a commit author's own address is the GitHub account GitHub names for it, a
     const gone = async () => ({ ok: true, json: async () => ({ data: { repository: { c0: null } } }) });
     assert.deepEqual((await commitLogins(ruShi, { fetchImpl: gone, tok: "t" })).asked, {});
   } finally { process.stderr.write = err; }
+});
+
+
+// --- the wall's DOM is bounded: one page at a time, a search across all ---
+// The contributors page used to put every row into its HTML at deploy (3,476
+// people, ~80,000 elements), which froze a browser on load. renderWall now
+// renders only a page of PAGE rows (?p=N), so the DOM stays small however
+// long the list grows, and a search renders at most SEARCH_MAX rows from
+// the whole list. These tests exercise the rendered output.
+
+// a synthetic list of n people, each with one change so ties keep the
+// given order (the wall sorts by count, then the list's own order)
+const crowd = (n) => Array.from({ length: n }, (_, i) => ({
+  name: `person-${String(i).padStart(5, "0")}`,
+  github: i % 3 === 0 ? `person-${String(i).padStart(5, "0")}` : undefined,
+  releases: [{ v: "0.1.1", what: ["one change"] }],
+}));
+const rowsIn = (html) => [...html.matchAll(/<tr id="([^"]+)"/g)].map((m) => m[1]);
+
+test("the initial HTML carries only a page of rows, however long the list", () => {
+  // three list sizes, each far larger than a page; the first page is the same
+  // bounded size in all of them
+  for (const total of [PAGE + 1, PAGE * 10, PAGE * 120]) {
+    const people = crowd(total);
+    const html = renderWall({ people }, "en", { page: 1 });
+    const rows = rowsIn(html);
+    assert.equal(rows.length, PAGE, `page 1 of ${total}`); // a full page, not the list
+    assert.ok(!html.includes(`person-${String(total - 1).padStart(5, "0")}`), `the last person is not on page 1 (${total})`);
+    // the page count is the list's, not 1
+    assert.equal(wallPages(people), Math.ceil(total / PAGE));
+    // the nav says where it is, and links the pages
+    assert.match(html, new RegExp(`Page 1 of ${Math.ceil(total / PAGE)}`));
+    assert.match(html, /class="cw-nav"/);
+    assert.match(html, /<a class="cw-pg" href="\?p=2"/);
+  }
+});
+
+test("a page shows its own slice, and the first, middle and last pages all render", () => {
+  const people = crowd(PAGE * 5 + 13);
+  const pages = wallPages(people);
+  assert.equal(pages, 6);
+  const ids = rowsIn(renderWall({ people }, "en", { page: 2 }));
+  assert.equal(ids.length, PAGE);
+  // page 2 starts at index PAGE, and page 1's first row is not on it
+  assert.equal(ids[0], anchors(people)[PAGE]);
+  assert.ok(!ids.includes(anchors(people)[0]));
+  // middle
+  const mid = rowsIn(renderWall({ people }, "en", { page: 3 }));
+  assert.equal(mid[0], anchors(people)[PAGE * 2]);
+  // last: the remainder, and its nav has no next page
+  const last = renderWall({ people }, "en", { page: pages });
+  assert.equal(rowsIn(last).length, 13);
+  assert.ok(last.includes(`Page ${pages} of ${pages}`));
+  assert.ok(!last.includes('aria-label="Next page"'));
+  // page 1 has no previous page
+  assert.ok(!renderWall({ people }, "en", { page: 1 }).includes('aria-label="Previous page"'));
+  // every page has its own rows, none shared, none missing
+  const seen = new Set();
+  for (let p = 1; p <= pages; p++) for (const id of rowsIn(renderWall({ people }, "en", { page: p }))) seen.add(id);
+  assert.equal(seen.size, people.length);
+});
+
+test("the page number is read safely: out of range clamps, garbage is page 1", () => {
+  const people = crowd(PAGE * 3);
+  const pages = wallPages(people);
+  assert.equal(pageOf(0, pages), 1);
+  assert.equal(pageOf(-5, pages), 1);
+  assert.equal(pageOf("abc", pages), 1);
+  assert.equal(pageOf("", pages), 1);
+  assert.equal(pageOf(NaN, pages), 1);
+  assert.equal(pageOf(2, pages), 2);
+  assert.equal(pageOf(999, pages), pages);
+  // and renderWall clamps the same way
+  assert.equal(rowsIn(renderWall({ people }, "en", { page: 999 })).length, rowsIn(renderWall({ people }, "en", { page: pages })).length);
+});
+
+test("search finds a person on another page, across the whole list", () => {
+  const people = crowd(PAGE * 4 + 5);
+  const target = people[PAGE * 3 + 3]; // on page 4, and has a GitHub login
+  const targetId = anchors(people)[PAGE * 3 + 3];
+  const html = renderWall({ people }, "en", { q: target.name });
+  const rows = rowsIn(html);
+  assert.deepEqual(rows, [targetId]); // found, though not on page 1
+  assert.ok(html.includes(`value="${target.name}"`)); // the finder keeps the query
+  assert.ok(!html.includes('class="cw-nav"')); // a search is one result list, no page nav
+  // a search by GitHub login finds the same row
+  assert.deepEqual(rowsIn(renderWall({ people }, "en", { q: target.github })), [targetId]);
+  // no match is an empty list, not the whole list
+  const none = renderWall({ people }, "en", { q: "no-such-person" });
+  assert.equal(rowsIn(none).length, 0);
+  assert.ok(none.includes("cw-empty"));
+  // the search is capped at SEARCH_MAX however many match
+  const many = crowd(SEARCH_MAX * 3);
+  const capped = renderWall({ people: many }, "en", { q: "person-0" });
+  assert.equal(rowsIn(capped).length, SEARCH_MAX);
+});
+
+test("the search index gives the page each person's row is on, so a finder can go there", () => {
+  const people = crowd(PAGE * 3 + 7);
+  const index = searchIndex({ people });
+  assert.equal(index.length, people.length);
+  // the person at index i is on page floor(i / PAGE) + 1
+  for (const i of [0, PAGE - 1, PAGE, PAGE * 2, people.length - 1]) {
+    const entry = index.find((e) => e.id === anchors(people)[i]);
+    assert.ok(entry, `index has ${anchors(people)[i]}`);
+    assert.equal(entry.p, Math.floor(i / PAGE) + 1, `page of index ${i}`);
+  }
+  // the keys are what wall.js matches: the name, lowercased
+  assert.ok(index.find((e) => e.id === anchors(people)[0]).k.includes(people[0].name.toLowerCase()));
+});
+
+test("English, Chinese and Japanese all render a bounded page with the finder", () => {
+  const people = crowd(PAGE * 2);
+  const words = { en: ["Find a name", "Page 1 of 2", "What came of it"], zh: ["查找名字", "第 1 页，共 2 页", "带来的改动"], ja: ["名前で探す", "1 / 2 ページ", "そこから生まれた"] };
+  for (const [lang, [find, where, led]] of Object.entries(words)) {
+    const html = renderWall({ people }, lang, { page: 1 });
+    assert.equal(rowsIn(html).length, PAGE, lang);
+    assert.ok(html.includes(`placeholder="${find}"`), `${lang} finder`);
+    assert.ok(html.includes(where), `${lang} page count`);
+    assert.ok(html.includes(led), `${lang} table head`);
+  }
+});
+
+test("a row keeps its details, links and count on its page", () => {
+  const people = [
+    { name: "Alice", github: "alice", via: ["GitHub", "Discord"], releases: [{ v: "0.1.9", what: ["gateway: one", "gateway: two", "gateway: three", "gateway: four"] }] },
+    ...crowd(PAGE),
+  ];
+  const html = renderWall({ people }, "en", { page: 1 });
+  // Alice has the most changes, so she is first on page 1
+  assert.match(html, /<tr id="alice"><td><div class="cw-who">/);
+  assert.match(html, /<a href="https:\/\/github\.com\/alice">Alice<\/a>/);
+  assert.match(html, /<span class="cw-count" title="4 changes">4<\/span>/);
+  // three lines shown, the rest under the details (all still present)
+  assert.match(html, /gateway: one/);
+  assert.match(html, /gateway: three/);
+  assert.match(html, /<summary>1 more<\/summary>/);
+  assert.match(html, /gateway: four/);
+  // the card link is not in the HTML (wall.js adds it)
+  assert.ok(!html.includes('class="cw-card"'));
+  // and her details survive a search for her
+  const found = renderWall({ people }, "en", { q: "alice" });
+  assert.match(found, /gateway: four/);
+});
+
+test("the replay is drawn from its own data, not the page's rows", () => {
+  // replay() reads people's releases and a release's time; it never reads
+  // renderWall's HTML, so a page of rows is enough to draw the whole bird
+  const people = crowd(300).map((p, i) => ({ ...p, releases: [{ v: `0.1.${(i % 20) + 1}`, what: p.releases[0].what }] }));
+  const tags = Array.from({ length: 20 }, (_, i) => ({ v: `0.1.${i + 1}`, t: 1000 + i * 60 }));
+  const r = replay(people, tags, {});
+  assert.equal(r.p.length, people.length); // everyone is in the replay
+  assert.equal(r.e.length, tags.length); // every release credited someone
+  // the page only mounts PAGE rows, but the replay still has them all
+  assert.equal(rowsIn(renderWall({ people }, "en", { page: 1 })).length, PAGE);
+  // every row id the replay points at is a row id renderWall gives (on some page)
+  const allIds = new Set();
+  for (let pg = 1; pg <= wallPages(people); pg++) for (const id of rowsIn(renderWall({ people }, "en", { page: pg }))) allIds.add(id);
+  for (const [, , id] of r.p) if (id) assert.ok(allIds.has(id), id);
 });
