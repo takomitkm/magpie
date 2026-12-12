@@ -82,12 +82,19 @@ async function fakePictures(ctx) {
   await ctx.route(/^https:\/\/pbs\.twimg\.com\//, (r) => r.fulfill({ status: 404, body: "" }));
 }
 
-// one of each finish (card.js tierOf): black gold at ten lines or more,
-// platinum at three, gold below
-const GH = all.get("xiaozhu1337"), XP = all.get("tmr11235"), CJK = [...all.values()].find((c) => c.name === "小八");
-const GOLD = [...all.values()].find((c) => c.github && c.lines.length === 1 && !c.count);
+// one of each finish (card.js tierOf): black at ten lines or more,
+// platinum at three, gold below. Pick them from the generated data rather
+// than hard-coding ids from one historical snapshot: the CI build is
+// regenerated from today's history.
+const lines = (c) => c.count || (c.lines || []).length; // public/card.js tierOf
+const list = [...all.values()].filter((c) => lines(c) >= 1);
+const GH = list.find((c) => lines(c) >= 10 && c.github);
+const XP = list.find((c) => lines(c) >= 10 && c.x && c !== GH) || list.find((c) => lines(c) >= 10 && c !== GH);
+const CJK = list.find((c) => /[\p{Script=Han}]/u.test(c.name) && lines(c) >= 3 && lines(c) < 10) || list.find((c) => /[\p{Script=Han}]/u.test(c.name));
+const GOLD = list.find((c) => c.github && lines(c) === 1 && c !== GH && c !== XP);
 assert.ok(GH && XP && CJK && GOLD, "the cards this test reads aren't in the data");
-const TIERS = new Map([[GH, "black"], [XP, "black"], [CJK, "plat"], [GOLD, "gold"]]);
+const tierOfCard = (c) => (lines(c) >= 10 ? "black" : lines(c) >= 3 ? "plat" : "gold");
+const TIERS = new Map([[GH, tierOfCard(GH)], [XP, tierOfCard(XP)], [CJK, tierOfCard(CJK)], [GOLD, "gold"]]);
 const words = { en: ["Turn over", "Copied", "Card"], zh: ["翻面", "已复制", "贡献卡"], ja: ["裏返す", "コピーしました", "カード"] };
 let fails = 0, runs = 0;
 
