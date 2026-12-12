@@ -20,8 +20,10 @@ on:
       - "site/wall.browser.mjs"
       - "site/card.browser.mjs"
       - ".github/workflows/contributors-browser.yml"
-  # a same-fork pull request runs this too: this fork suppresses push events
-  # on non-default branches, so a PR (base: main) is the reliable trigger.
+  # A same-fork pull request runs this too. This fork only starts a
+  # feature branch's workflow once its path is known on the default branch
+  # (the dispatch-only stub there registers it); after that a push to the
+  # branch triggers the full file here.
   pull_request:
     branches: [main]
     paths:
