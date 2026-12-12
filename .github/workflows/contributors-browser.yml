@@ -20,6 +20,21 @@ on:
       - "site/wall.browser.mjs"
       - "site/card.browser.mjs"
       - ".github/workflows/contributors-browser.yml"
+  # a same-fork pull request runs this too: this fork suppresses push events
+  # on non-default branches, so a PR (base: main) is the reliable trigger.
+  pull_request:
+    branches: [main]
+    paths:
+      - "site/credits.mjs"
+      - "site/credits-cli.mjs"
+      - "site/cards.js"
+      - "site/public/wall.js"
+      - "site/public/docs.css"
+      - "site/public/docs/**"
+      - "site/public/contributors-replay.js"
+      - "site/wall.browser.mjs"
+      - "site/card.browser.mjs"
+      - ".github/workflows/contributors-browser.yml"
   workflow_dispatch:
 
 permissions:
