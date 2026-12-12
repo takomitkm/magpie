@@ -19,8 +19,14 @@ const pub = new URL("./public/", import.meta.url);
 const shots = process.argv[2];
 if (shots) await mkdir(shots, { recursive: true });
 const data = JSON.parse(await readFile(process.env.WALL_JSON || new URL("contributors.json", pub), "utf8"));
-const replay = await readFile(process.env.REPLAY_JSON || new URL("contributors/replay.json", pub)).catch(() => null);
-if (!replay) console.log("no replay.json: the replay's checks are left out");
+const replay = await readFile(process.env.REPLAY_JSON || new URL("contributors/replay.json", pub)).then((b) => {
+  const j = JSON.parse(b);
+  // a build with no tagged releases has no replay frames to draw; treat it
+  // the same as no replay.json rather than waiting for a button that never
+  // appears (the replay data/code is covered by the unit tests regardless)
+  return Array.isArray(j.v) && j.v.length ? b : null;
+}).catch(() => null);
+if (!replay) console.log("no replay data: the replay's checks are left out");
 const index = searchIndex(data);
 const indexJSON = JSON.stringify(index);
 const pages = wallPages(data.people);
