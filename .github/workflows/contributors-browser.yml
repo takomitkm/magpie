@@ -1,0 +1,57 @@
+name: Contributors browser tests
+
+# The contributors wall's browser suites need Playwright's Chromium and
+# WebKit; the Test workflow's `node --test site/*.test.mjs` has no browsers
+# and leaves them out. This runs the two by-hand suites (site/wall.browser.mjs
+# and site/card.browser.mjs) against the data the deploy build generates, so
+# both engines, all three languages, both widths and script on/off are
+# exercised where a browser exists.
+on:
+  push:
+    branches: [perf/contributors-bounded-dom]
+    paths:
+      - "site/credits.mjs"
+      - "site/credits-cli.mjs"
+      - "site/cards.js"
+      - "site/public/wall.js"
+      - "site/public/docs.css"
+      - "site/public/docs/**"
+      - "site/public/contributors-replay.js"
+      - "site/wall.browser.mjs"
+      - "site/card.browser.mjs"
+      - ".github/workflows/contributors-browser.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    name: wall and card browser tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # credits-cli.mjs wall reads every tagged commit: a shallow clone
+          # would build an empty list.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Playwright (Chromium and WebKit)
+        working-directory: site
+        run: |
+          npm install --no-save --no-package-lock playwright
+          npx playwright install --with-deps chromium webkit
+      - name: Build the contributors data
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node site/credits-cli.mjs wall
+      - name: Check the build produced the full list
+        run: |
+          node -e "const d = require('./site/public/contributors.json'); if (!Array.isArray(d.people) || d.people.length < 100) { console.error('contributors build produced', d.people && d.people.length, 'people'); process.exit(1); } console.log('contributors:', d.people.length)"
+      - name: Wall browser tests
+        run: node site/wall.browser.mjs
+      - name: Card browser tests
+        run: node site/card.browser.mjs
