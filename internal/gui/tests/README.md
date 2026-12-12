@@ -33,6 +33,16 @@ English and Chinese at 980px and 420px on Chromium and WebKit, with
 Playwright's clock; `MAGPIE_ASSETS` selects older assets to see it fail,
 `BROWSER`, `LANGS` and `WIDTHS` narrow a run.
 
+`routing-quotas-in-sight.test.cjs` checks that Routing's allowances stay
+current while it is in sight (JNDliuliuM on X: they stood as first read
+until a card was refreshed by hand on Providers). A minute after the last
+read the page reads them again and the account's tooltip shows the new
+window; out of sight nothing is read for minutes, and coming back reads
+at once, once; Agents reads none, Providers reads as Routing does; every
+read is unasked. All five languages at 1100px and 420px on Chromium and
+WebKit, with Playwright's clock; `MAGPIE_ASSETS` selects older assets to
+see it fail, `BROWSER`, `LANGS` and `WIDTHS` narrow a run.
+
 `routing-list-containment.test.cjs` checks Routing's requests and accounts
 have a layout boundary without paint clipping (#9157), and compares every
 box and the page's scroll range with that boundary disabled. Both stacked
@@ -2975,6 +2985,19 @@ from `/api/plugins/listings` with their buttons waiting on npm, and once
 Install and the installed plugin's "v… out". It runs in Chromium and
 WebKit, in English and Chinese:
 node --test internal/gui/tests/plugin-progressive.test.cjs
+
+`plugin-readme-math.test.cjs` opens a plugin whose README has TeX math
+(magpie-speed-lab's own lines, KaCli on Discord) and checks it is drawn
+as MathML by Temml, which the page asks of magpie (`vendor/temml`) only
+then, once, and never of another host; a README with none loads nothing.
+Both display formulas are block math, the inline ones keep their place in
+bold and emphasis, prices ($5 and $10), code spans, a fence and an
+escaped `\$` stay words, and math Temml can't read keeps its source. A
+display formula wider than a 420px window scrolls inside its own line and
+never the page. All five languages at 980px and 420px, Chromium and
+WebKit; the API is faked, `MAGPIE_ASSETS` selects older assets to see it
+fail, and `ARTIFACT_DIR` keeps screenshots:
+node --test internal/gui/tests/plugin-readme-math.test.cjs
 
 `lightweight.test.cjs` checks Settings → General's Lightweight mode row
 (#580): off for a user who never chose, On and Off saved as `lightweight`

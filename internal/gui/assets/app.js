@@ -5023,6 +5023,11 @@ function openPicker(agent, field, anchor, ev, only) {
   if (!web || !matchMedia("(pointer: coarse)").matches) q.focus();
 }
 
+// noneOfMagpies: field is the one magpie is picked in, and the agent's
+// model list (agent-models) leaves out every one of magpie's models
+const noneOfMagpies = (a, f) => !connectField(a) && !NATIVE_ONLY[kindOf(a)] && a.models?.listed > 0 && !a.models.shown
+  && f === (a.fields.find((x) => x.key === "model") || a.fields[0]);
+
 // pickerOptions are what a picker of field offers, in its order, with the
 // rows a picker adds of its own (Default, Disconnect from magpie).
 function pickerOptions(agent, field, only) {
@@ -5095,6 +5100,14 @@ function pickerOptions(agent, field, only) {
   if (agent.wired && field.key === "model" && !only && !field.menu && !field.onPick) {
     const at = options.findIndex((o) => !o.reset);
     options.splice(at < 0 ? options.length : at, 0, { value: "\0disconnect", label: t("Disconnect from magpie"), note: t("put back what {agent} had before magpie", { agent: agent.name }), svg: UNPLUG, reset: true, run: () => askDisconnect(agent) });
+  }
+  // its model list leaves out every one of magpie's models ("Only models I
+  // pick" with none of them ticked): the picker had only Default and the
+  // agent's own, with no word of why, and the routing groups seemed gone
+  // (linrongbin16 on Discord). The row says so and opens that list.
+  if (!only && !field.menu && !field.onPick && noneOfMagpies(agent, field)) {
+    const at = options.findIndex((o) => !o.reset);
+    options.splice(at < 0 ? options.length : at, 0, { value: "\0modellist", label: t("Pick magpie's models…"), note: t("{agent}'s model list has none of them", { agent: agent.name }), svg: "M2 3.5h2M6 3.5h8M2 8h2M6 8h8M2 12.5h2M6 12.5h8", reset: true, run: (anchor) => openAgentModels(agent, anchor, { stopPropagation() {} }) });
   }
   const modelPicker = (["model", "small", "large", MEMORIES, SUB_MODEL, AUTO_MODE, ADVISOR, COMPACT_MODEL, "executor", "planner", ...ROLE_MODELS].includes(field.label) || hermesBot(field)) && !only;
   return { options, groups, modelPicker, effortPicker };
@@ -5590,12 +5603,16 @@ function tellTag(tell) {
 // contextTag: the small grey 1M by a model that holds a million tokens or
 // more (Cursor's names said it, and no longer do); the usual 128K–400K
 // aren't marked, as nearly every model has one of those; nor is a name
-// that says it itself ("GPT-5.5 Mini (1M)", kept to tell it from another)
-function contextTag(n, name) {
+// that says it itself ("GPT-5.5 Mini (1M)", kept to tell it from another).
+// o is the model or option: marked by its whole window when it has one,
+// else its context, so GPT-5.4 and later are marked by the 1,050,000
+// OpenAI names, not the 922,000 a prompt may take (plugins#2380)
+function contextTag(o, name) {
+  const n = o.whole || o.context;
   if (!(n >= 1e6) || /\b\d+M\b/.test(name || "")) return null;
   const m = n / 1e6;
   const tag = el("span", "badge ctx", (Number.isInteger(m) ? m : m.toFixed(1)) + "M");
-  tag.title = t("holds {n} tokens", { n: n.toLocaleString(intlLang()) });
+  tag.title = windowWords(n, o.context);
   return tag;
 }
 
@@ -5724,7 +5741,7 @@ function renderList() {
     if (o.free || o.zero || (pick.modelPicker && o.value && namedFree(o.value, o.label))) words.append(freeBadge(o.free, o.zero));
     const rate = rateTag(o.rate, o.rateWas);
     if (rate) words.append(rate);
-    const ctx = contextTag(o.context, o.label);
+    const ctx = contextTag(o, o.label);
     if (ctx) words.append(ctx);
     const speed = pick.modelPicker && speedTag(o);
     if (speed) words.append(speed);
@@ -5742,7 +5759,7 @@ function renderList() {
     // a note cut off by its ellipsis reads whole on hover (#907)
     if (note) { const n = el("span", "n", note); n.title = note; words.append(n); }
     li.append(words);
-    if (o.run) li.title = t(DISCONNECT_TIP, { agent: pick.agent.name });
+    if (o.value === "\0disconnect") li.title = t(DISCONNECT_TIP, { agent: pick.agent.name });
     if (pick.modelPicker && o.value && !o.custom && !o.run && !o.why) {
       const star = el("button", "favorite" + (isFavorite(o) ? " on" : ""));
       star.title = isFavorite(o) ? t("Remove from favorites") : t("Add to favorites");
@@ -5887,7 +5904,7 @@ async function commit(value) {
     return;
   }
   closePicker();
-  if (opt?.run) return opt.run(); // an act rather than a value (Disconnect from magpie)
+  if (opt?.run) return opt.run(anchor); // an act rather than a value (Disconnect from magpie, the model list)
   if (field.onPick) return field.onPick(value, opt); // a picker opened for something other than an agent's setting
   if (field.menu) {
     // a tier chosen: its model, then an omp role's level
@@ -6518,7 +6535,8 @@ function renderProviders(quiet) {
   // while picking (pvpick.js), its rows and bar take the place of these
   $("#pvSelect").hidden = !!pvSel || providers.providers.length < 2;
   if (pvSel) pvSelBar();
-  renderExcluded();
+  // the sign-ins magpie leaves alone, drawn by excluded.js
+  modDraw("renderExcluded", () => import("./excluded.js"), () => renderExcluded());
   renderFileError();
   renderMovable();
   renderProviderDiscovery();
@@ -6820,47 +6838,6 @@ function depLine(kind, head, why, ...acts) {
   a.append(...acts);
   card.append(el("span", "dep-dot"), body, a);
   return card;
-}
-
-// Sign-ins magpie found but leaves alone, so nobody wonders why an agent that
-// is clearly logged in is not in the list: the ones the user removed.
-function renderExcluded() {
-  const box = $("#excluded");
-  box.replaceChildren();
-  for (const x of providers.excluded) {
-    if (x.quiet) continue; // dismissed: the Add sheet offers it back (#116)
-    const r = el("div", "excluded");
-    r.append(icon(x.agentIcon), el("span", "", ""));
-    r.lastChild.append(el("b", "", t(x.signedOut ? "{agent}'s saved accounts aren't offered. " : "{agent} is signed in, but stays out of this list. ", { agent: x.agentName })), x.signedOut ? x.why : t(x.why));
-    if (x.provider) {
-      const back = el("button", "link", t("Add it back"));
-      back.onclick = () => providerAction("show", { id: x.provider }, t("{name} added back", { name: x.agentName }));
-      const quiet = el("button", "link", t("Don't remind me"));
-      quiet.title = t("Hide this line; Add a provider still offers it back");
-      quiet.onclick = () => providerAction("quiet", { id: x.provider });
-      const out = el("button", "link", t("Sign out"));
-      out.title = t("magpie signs out the accounts it keeps for {name}; adding it again signs in afresh", { name: x.agentName });
-      out.onclick = () => forgetAsk("askForgetAccount", x);
-      r.lastChild.append(" ", back, " · ", quiet, " · ", out);
-    }
-    // an agent signed out here (a banned account logged out, say) lists
-    // its saved accounts nowhere else, so this is where they are removed
-    // the keychain didn't give Codex's sign-in (#2367): read it once more,
-    // the refusal magpie kept dropped, rather than wait it out or restart
-    if (x.retry) {
-      const again = el("button", "link", t("Try again"));
-      again.title = t("Ask the macOS keychain for {agent}'s sign-in again", { agent: x.agentName });
-      again.onclick = () => providerAction("keychain-retry", {}, t("{agent}'s sign-in was read from the keychain", { agent: x.agentName }));
-      r.lastChild.append(" ", again);
-    }
-    if (x.signedOut && x.users?.length) {
-      const rm = el("button", "link", t("Remove"));
-      rm.title = t("magpie forgets the accounts it saved; {agent}'s own files are left as they are", { agent: x.agentName });
-      rm.onclick = () => forgetAsk("askForgetSaved", x);
-      r.lastChild.append(x.retry ? " · " : " ", rm);
-    }
-    box.append(r);
-  }
 }
 
 // askForgetSaved, askForgetAccount and askSignOutLogin are in forgetask.js,
@@ -10256,12 +10233,11 @@ function drawEditor(p, presetID) {
       to.append(...field(head, l));
     }
   }
-  // lcc580 on X
+  // a Remote magpie's Model names, and a saved one's Update
+  // (remotemagpie.js)
   if ((p?.preset || pr?.id) === "remote-magpie") {
-    const [l, c] = tick(t("With the provider serving it there"), !!draft.upstreamProviders);
-    l.classList.add("upstream-providers");
-    c.onchange = () => { draft.upstreamProviders = c.checked; draft.onUpstreamProviders?.(); };
-    ed.append(...field(t("Model names"), l));
+    const at = ed.appendChild(new Comment()), d = draft;
+    import("./remotemagpie.js").then(() => remoteMagpieRows(p, at, () => draft === d && at.isConnected), statusErr);
   }
 
   // A user-defined provider can have its own picture; presets keep theirs.
@@ -11917,7 +11893,7 @@ function renderModels(p) {
       if (mt) c.append(mt);
       const load = loadTag(m.loadTo != null ? [m.load, m.loadTo] : m.load, m.loads);
       if (load) c.append(load);
-      const ctx = contextTag(m.context, m.name);
+      const ctx = contextTag(m, m.name);
       if (ctx) c.append(ctx);
       // the number Claude Desktop's menu says beside this model (#2578)
       if (m.desktop) {
@@ -16278,6 +16254,8 @@ function quotasOpened() {
 // A load is never swallowed by a lesser one on its way. A stale answer
 // (X-Magpie-Reading) is asked again every 1.5s, 30s at most (#959).
 let quotasLoading = null, quotasLater = 0, quotasTries = 0;
+// when the last whole read went out (Date.now()), answered or not
+let quotasSentAt = 0;
 // accounts the gateway is reading yet (X-Magpie-Reading, asked again):
 // their cards keep the room they had (usageWaiting in page.js)
 let quotasReading = false;
@@ -16292,6 +16270,7 @@ function loadQuotas(asked, again) {
   const p = Promise.resolve(quotasLoading).catch(() => {})
     .then(() => {
       began = quotaRefreshVersion;
+      quotasSentAt = Date.now();
       // the curves come on their own: the allowances now never wait for
       // them (a remote magpie's history can take seconds; #3192)
       loadQuotaHist();
@@ -16317,12 +16296,35 @@ function loadQuotas(asked, again) {
       globalThis.markBalances?.();
       if (reading && !quotasLater && ++quotasTries <= 20) quotasLater = setTimeout(() => { quotasLater = 0; loadQuotas(false, true); }, 1500);
       if (mode === "panel" && state?.agents && !panelAccts) panelAccounts();
+      quotasInSight(false);
     });
   p.asked = asked;
   quotasLoading = p;
   if (mode !== "panel") globalThis.quotaReading?.(p);
   return p;
 }
+
+// quotasInSight: Routing, its groups and Providers draw the allowances
+// Usage last read (quotas). While one of them is in sight they are read
+// again, unasked, a minute after the last read went out, and at once when
+// the page, or the window, comes back after that: Routing showed what it
+// read on the way in until the reader went to Providers and refreshed a
+// card by hand (JNDliuliuM on X). An unasked
+// read is the one Usage's timer makes: each vendor is asked at most once
+// a minute (the caches in internal/provider), a Claude account on its own
+// longer wait, and with allowances read only when asked (#1518) none is
+// asked at all; it gives what the last read left. Out of sight nothing
+// waits (#3185). read false only sets the next one going (a read landed).
+let quotasSightTimer = 0;
+function quotasInSight(read = true) {
+  clearTimeout(quotasSightTimer);
+  if (mode === "panel" || document.hidden || !(rtView(view) || view === "providers" && !featuresOff.has("usage"))) return;
+  const due = Math.max(quotasSentAt, quotasAt) + 60e3 - Date.now();
+  // a read's end sets the next one going
+  if (read && (!quotas || due <= 0)) return loadQuotas();
+  quotasSightTimer = setTimeout(quotasInSight, Math.max(due, 1e3));
+}
+document.addEventListener("visibilitychange", () => quotasInSight());
 
 // loadQuotaHist reads the allowances' history for the curves, and draws
 // them again only when it differs from what is drawn, or on its first
@@ -20952,7 +20954,8 @@ function renderProxy(s, keep) {
     modes: withSavedMode([["auto", t("Auto")], ["off", t("Off")], ["custom", t("Custom")]], cur === "saved"),
     again: () => renderProxy(s, keep),
   });
-  renderProxyCheck(s, row);
+  // its Test and what it found, drawn by proxies.js
+  modDraw("renderProxyCheck", () => import("./proxies.js"), () => renderProxyCheck(s, row));
   // the plugin downloads' and updates' rows, drawn by pluginproxy.js
   modDraw("renderPluginProxy", () => import("./pluginproxy.js"), () => renderPluginProxy(s, keep));
 }
@@ -21030,64 +21033,6 @@ function proxyRow(s, keep, o) {
   for (const button of modes.querySelectorAll("button")) button.onblur = saveOnLeave;
   row.append(modes);
   return row;
-}
-
-let proxyCheck = null; // { key, busy, out, err }
-function renderProxyCheck(s, row) {
-  const key = (s.proxySource || "") + "|" + (s.proxyNow || "");
-  if (proxyCheck && proxyCheck.key !== key && !proxyCheck.busy) proxyCheck = null;
-  const test = el("button", "text proxy-test", proxyCheck?.busy ? t("Testing…") : t("Test"));
-  test.title = t("Ask Cloudflare through the proxy and direct, and compare the addresses the two leave from");
-  test.disabled = !!proxyCheck?.busy;
-  test.onclick = () => {
-    proxyCheck = { key, busy: true };
-    renderProxyCheck(s, row);
-    api("proxy/check", {})
-      .then((out) => { proxyCheck = { key, out }; })
-      .catch((e) => { proxyCheck = { key, err: t(e.message) }; })
-      .finally(() => {
-        // Settings may have been drawn again meanwhile: draw on the row there now
-        const now = row.isConnected ? row : document.querySelector("#proxySegs .proxy-controls");
-        if (now) renderProxyCheck(now === row ? s : prefs, now);
-      });
-  };
-  row.querySelector(".proxy-test")?.remove();
-  row.prepend(test);
-  let line = document.getElementById("proxyCheck");
-  if (!line) {
-    line = el("div", "sub proxy-check");
-    line.id = "proxyCheck";
-    line.setAttribute("role", "status");
-    $("#proxySub").after(line);
-  }
-  const [text, bad] = proxyCheckText(proxyCheck);
-  line.hidden = !text;
-  line.textContent = line.title = text;
-  line.classList.toggle("err", bad);
-}
-
-// proxyCheckText: what the test found, and whether it is a failure.
-function proxyCheckText(c) {
-  if (!c || c.busy) return ["", false];
-  if (c.err) return [t("The test couldn't run: {error}", { error: c.err }), true];
-  const where = (leg) => leg.loc ? `${leg.ip} (${leg.loc})` : leg.ip;
-  const d = c.out?.direct || {};
-  const direct = d.ip ? where(d) : t("nowhere, they fail ({error})", { error: d.error || "" });
-  const via = c.out?.through;
-  if (!via) {
-    return d.ip
-      ? [t("No proxy in force: requests leave from {where}, {ms} ms", { where: where(d), ms: d.ms || 0 }), false]
-      : [t("No proxy in force, and a direct request failed: {error}", { error: d.error || "" }), true];
-  }
-  if (!via.ip) return [t("The proxy failed: {error}. Direct requests leave from {direct}", { error: via.error || "", direct }), true];
-  // One address both ways: the connection tells whether the proxy took the
-  // request. A TUN or system VPN sends the direct one out its exit too (#2369).
-  if (d.ip && via.ip === d.ip) {
-    return via.proxied
-      ? [t("The proxy took the requests, but they leave from {where} as direct ones do: a TUN or system VPN may send every request out one exit, so the address can't tell the two paths apart", { where: where(via) }), false]
-      : [t("The request through the proxy didn't connect to it and leaves from {where}, the same address as direct ones: the proxy is passed by", { where: where(via) }), true];
-  }
-  return [t("Works: through the proxy requests leave from {where}, {ms} ms; direct ones from {direct}", { where: where(via), ms: via.ms || 0, direct }), false];
 }
 
 // warmTimes is a daily warm-up's times of day as settings keep them: the
@@ -22778,8 +22723,9 @@ async function show(v) {
   if (v === "providers" && providersBehind) renderProviders();
   if (v === "providers" || rtView(v) || providersPage(v)) loadProviders().then(back, statusErr);
   // Routing's accounts' windows as Usage read them (#1833), never an asked read
-  // and Providers' balances (rowBalance, plugins/usage/page.js)
-  if ((rtView(v) || v === "providers" && !featuresOff.has("usage")) && (!quotas || Date.now() - quotasAt > 60e3)) loadQuotas();
+  // and Providers' balances (rowBalance, plugins/usage/page.js), and again
+  // while the page is in sight (quotasInSight); another page lets it go
+  quotasInSight();
   if (v === "settings") (settingsLoad = loadSettings()).then(back, settingsUnread);
   if (v === "plugins") window.loadPlugins?.()?.then(back);
   // Agents opened from another page reads them again when the last read is

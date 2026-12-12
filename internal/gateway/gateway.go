@@ -1443,6 +1443,10 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc("POST "+RestartPath, s.restartToUpdate)
 	// an update another magpie using this one asks for (a full-access key)
 	mux.HandleFunc("POST "+provider.RemoteUpdatePath, s.remoteUpdate)
+	// an update another magpie pushes to this one, checked as a download
+	// from the feed is (a full-access key; update_push.go)
+	mux.HandleFunc("GET "+update.PushPath, s.pushInfo)
+	mux.HandleFunc("POST "+update.PushPath, s.takePush)
 	mux.HandleFunc("GET /v1/magpie/omarchy", s.omarchyTheme)
 	mux.HandleFunc("OPTIONS /v1/magpie/omarchy", s.omarchyTheme)
 	mux.HandleFunc("POST /v1/chat/completions", s.handle(provider.Chat))
@@ -7504,7 +7508,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// a compaction a rule sent to a model of its own leaves the
 			// conversation, and the turn's size, where they were
 			if hit == nil || !hit.Compact {
-				answeredStanding(stuck, c, aff.Turn, call.Usage, standsInFor(c, plannedCs, plannedOrder))
+				answeredStanding(stuck, c, aff.Turn, call.Usage, standsInFor(c, plannedCs, plannedOrder), aff.Within)
 				// what it answered, it holds: whatever it refused as too
 				// long on the way is forgotten (#3453)
 				forgetOverflow(stuck, c)
@@ -8920,11 +8924,14 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	// (effort_variants.go); any other model as magpie knows it
 	upstream := provider.UpstreamNameAsIn(wiresOf(r.Context()), p.ID, model, p.SentIDAt(model, sentEffortIf(p, model, proto, body)))
 	var relModel func()
+	// Claude Code's billing line, cut below (withoutBillingLine), is cut
+	// here with the model in the one copy of a long body
+	cutBilling := proto == provider.Anthropic && dropsBillingLine(p, proto, model, upstream)
 	if proto == provider.Anthropic && !anthropicModel.MatchString(model) && !provider.Reasonless(p.ID, model) &&
 		!anthropicReplaysThinking(p.VendorHost(), model) && !anthropicReplaysThinking(p.VendorHost(), upstream) {
-		body, relModel = rewriteModelAndThinkingOffHeld(body, upstream)
+		body, relModel = rewriteModelAndThinkingOffHeldCut(body, upstream, cutBilling)
 	} else {
-		body, relModel = rewriteModelHeld(body, upstream)
+		body, relModel = rewriteModelHeldCut(body, upstream, cutBilling)
 	}
 	if relModel != nil {
 		defer relModel()
@@ -8970,6 +8977,11 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			body = withCompactionTrigger(body)
 		}
 		body = withFields(body, map[string]any{"stream": true})
+	}
+	if proto == provider.Responses && codexAudioAccount(p) {
+		// a sound in Chat's shape, in the shape Codex sends one
+		// (codex_audio.go)
+		body = codexAudio(body)
 	}
 	if !wholeMessages && gather == nil {
 		// the reply the agent asked, so its own Accept goes with it
@@ -12874,7 +12886,7 @@ func buildFor(p provider.Provider, proto provider.Protocol, r *Request, model st
 		c.videoOff = true
 		r = &c
 	}
-	if proto == provider.Anthropic && p.IsPlugin() && anyPart(r, isAudio) && takesAudio(p.ID, model) {
+	if (proto == provider.Anthropic && p.IsPlugin() || proto == provider.Responses && codexAudioAccount(p)) && anyPart(r, isAudio) && takesAudio(p.ID, model) {
 		c := *r
 		c.audioOn = true
 		r = &c
@@ -13262,12 +13274,19 @@ func modelOf(body []byte) string {
 // Claude Code in (packy) takes a body with its fields sorted and its < and >
 // escaped, as re-encoding leaves it, for one tampered with (#179).
 func rewriteModel(body []byte, model string) []byte {
-	out, _ := rewriteModelWithLong(body, model, false)
+	out, _ := rewriteModelWithLong(body, model, false, false)
 	return out
 }
 
 func rewriteModelHeld(body []byte, model string) ([]byte, func()) {
-	out, pre := rewriteModelWithLong(body, model, true)
+	return rewriteModelHeldCut(body, model, false)
+}
+
+// rewriteModelHeldCut is rewriteModelHeld; cutBilling, a long body's
+// billing line is cut from its system in the same copy (withoutBillingLine
+// then finds none).
+func rewriteModelHeldCut(body []byte, model string, cutBilling bool) ([]byte, func()) {
+	out, pre := rewriteModelWithLong(body, model, true, cutBilling)
 	if pre == nil {
 		return out, nil
 	}
@@ -13277,6 +13296,12 @@ func rewriteModelHeld(body []byte, model string) ([]byte, func()) {
 // rewriteModelAndThinkingOffHeld applies rewriteModel and thinkingOffUnlessAsked
 // in a single allocation when body is a held long JSON object that needs both.
 func rewriteModelAndThinkingOffHeld(body []byte, model string) ([]byte, func()) {
+	return rewriteModelAndThinkingOffHeldCut(body, model, false)
+}
+
+// rewriteModelAndThinkingOffHeldCut is rewriteModelAndThinkingOffHeld;
+// cutBilling, as rewriteModelHeldCut, where the model alone is rewritten.
+func rewriteModelAndThinkingOffHeldCut(body []byte, model string, cutBilling bool) ([]byte, func()) {
 	if len(body) < validMemoMin {
 		if out, ok := rewriteModelAndThinkingOffShort(body, model); ok {
 			return out, nil
@@ -13333,7 +13358,7 @@ func rewriteModelAndThinkingOffHeld(body []byte, model string) ([]byte, func()) 
 			}
 		}
 	}
-	return rewriteModelHeld(body, model)
+	return rewriteModelHeldCut(body, model, cutBilling)
 }
 
 // rewriteModelAndThinkingOffShort is the same for a body short of
@@ -13366,7 +13391,7 @@ func rewriteModelAndThinkingOffShort(body []byte, model string) ([]byte, bool) {
 	return append(out, thinkingOffSuffix...), true
 }
 
-func rewriteModelWithLong(body []byte, model string, keepLong bool) ([]byte, *heldLong) {
+func rewriteModelWithLong(body []byte, model string, keepLong, cutBilling bool) ([]byte, *heldLong) {
 	var oldMembers []memberSpan
 	var lead int
 	if len(body) >= validMemoMin {
@@ -13385,6 +13410,11 @@ func rewriteModelWithLong(body []byte, model string, keepLong bool) ([]byte, *he
 						return body, nil
 					}
 					name, _ := json.Marshal(model)
+					if cutBilling {
+						if out, held, ok := modelAndBillingCut(body, lead, oldMembers, m, name, keepLong); ok {
+							return out, held
+						}
+					}
 					idx := lead + m.v0
 					out := make([]byte, 0, len(body)-len(val)+len(name))
 					out = append(out, body[:idx]...)
