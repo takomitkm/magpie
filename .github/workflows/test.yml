@@ -299,3 +299,33 @@ jobs:
         # these read the sources, and went red on main after pushes that ran
         # chosen GUI files only (#5425)
         run: node --test internal/gui/tests/nav-timeout.test.cjs internal/gui/tests/i18n-keys.test.cjs internal/gui/tests/i18n-en-no-cjk.test.cjs
+
+  contributors-browser:
+    name: contributors browser tests (chromium + webkit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # credits-cli.mjs wall reads every tagged commit: a shallow clone
+          # would build an empty list.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Playwright (Chromium and WebKit)
+        working-directory: site
+        run: |
+          npm install --no-save --no-package-lock playwright
+          npx playwright install --with-deps chromium webkit
+      - name: Build the contributors data
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node site/credits-cli.mjs wall
+      - name: Check the build produced the full list
+        run: |
+          node -e "const d = require('./site/public/contributors.json'); if (!Array.isArray(d.people) || d.people.length < 100) { console.error('contributors build produced', d.people && d.people.length, 'people'); process.exit(1); } console.log('contributors:', d.people.length)"
+      - name: Wall browser tests
+        run: node site/wall.browser.mjs
+      - name: Card browser tests
+        run: node site/card.browser.mjs
