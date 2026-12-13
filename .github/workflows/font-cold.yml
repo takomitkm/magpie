@@ -1,0 +1,81 @@
+name: Bug 2104915 - cold font IPC repro (Firefox 162)
+
+on:
+  push:
+    branches: [ci/bug-2104915-cold-font]
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: 'Number of cold runs per case'
+        required: false
+        default: '3'
+
+permissions:
+  contents: read
+
+jobs:
+  cold-font:
+    name: cold-font (${{ matrix.case }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [repro, live]
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Firefox 162 (MSI)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $url='https://ftp.mozilla.org/pub/firefox/releases/162.0/win64/en-US/Firefox Setup 162.0.msi'
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\Firefox162.msi" -UseBasicParsing
+          Write-Host ("MSI size: " + (Get-Item "$env:RUNNER_TEMP\Firefox162.msi").Length)
+
+      - name: Install Firefox 162
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $dst="$env:RUNNER_TEMP\Firefox162"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          $p=Start-Process -FilePath msiexec.exe -ArgumentList @('/i', "$env:RUNNER_TEMP\Firefox162.msi", '/qn', "TARGETDIR=$dst") -Wait -PassThru
+          Write-Host "msiexec exit=$($p.ExitCode)"
+          $ff=(Get-ChildItem $dst -Filter firefox.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          if (-not $ff) { $ff='C:\Program Files\Mozilla Firefox\firefox.exe' }
+          if (-not $ff -or -not (Test-Path $ff)) { throw "Firefox install failed: no firefox.exe found" }
+          Write-Host "FF=$ff"
+          "FF=$ff" | Out-File -FilePath "$env:GITHUB_ENV" -Append -Encoding utf8
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run cold/warm profile captures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $fixtures="$env:GITHUB_WORKSPACE\fixtures"
+          $outdir="$env:GITHUB_WORKSPACE\artifacts"
+          New-Item -ItemType Directory -Force -Path $outdir | Out-Null
+          $page = if ('${{ matrix.case }}' -eq 'live') { 'live-contributors-2026-12-13.html' } else { 'repro.html' }
+          $n=3
+          if ('${{ github.event.inputs.runs }}' -ne '') { $n=[int]'${{ github.event.inputs.runs }}' }
+          for ($i=1; $i -le $n; $i++) {
+            $tag="cold_${{ matrix.case }}_$i"
+            python scripts/run_cold.py --tag $tag --page "$fixtures\$page" --firefox $env:FF --out $outdir
+            if ($LASTEXITCODE -ne 0) { throw "run_cold failed for $tag" }
+          }
+          Write-Host "=== extract metrics ==="
+          python scripts/extract_font_metrics.py $outdir
+
+      - name: Upload profiles and metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: font-cold-${{ matrix.case }}
+          path: |
+            artifacts/*.json
+            artifacts/*.txt
+          if-no-files-found: warn
