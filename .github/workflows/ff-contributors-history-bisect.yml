@@ -494,7 +494,9 @@ jobs:
       - name: Build final summary
         shell: bash
         run: |
-          python ff-bisect/harness/summary.py out > out/summary.md
+          # summary.py writes out/summary.md itself and prints to stderr; do
+          # NOT redirect stdout into the file (it would pollute the report).
+          python ff-bisect/harness/summary.py out
           {
             echo "### FF contributors bisect"
             echo "- See summary.md for the full report."

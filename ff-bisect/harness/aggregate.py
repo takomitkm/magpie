@@ -87,8 +87,16 @@ def summarize_measurements(ms):
               "aggregate_core_eq", "sustained_high_s"]:
         vals = [num(c.get(k)) for c in cpus if num(c.get(k)) is not None]
         res[k] = median(vals)
-    res["longTaskTotal"] = median([sum(m.get("longTasks", []) and [lt["dur"] for lt in m.get("longTasks", [])] or [0]) for m in ms])
-    res["longTaskCount"] = median([len(m.get("longTasks", [])) for m in ms])
+    supported = bool(ms and ms[0].get("longtaskSupported"))
+    # Firefox has no Long Tasks API: longTaskTotal/count are null (no
+    # evidence), NOT 0. Only when supported do we aggregate real values.
+    if supported:
+        res["longTaskTotal"] = median([sum(lt["dur"] for lt in m.get("longTasks", [])) for m in ms])
+        res["longTaskCount"] = median([len(m.get("longTasks", [])) for m in ms])
+    else:
+        res["longTaskTotal"] = None
+        res["longTaskCount"] = None
+    res["longtaskSupported"] = supported
     res["hung"] = any(m.get("hung") for m in ms)
     res["n"] = len(ms)
     return res
@@ -148,7 +156,7 @@ def main():
           "responseStart", "paint_first-contentful-paint", "lcp", "fontsReady",
           "maxRafGap", "peak_thread_cpu_pct", "p95_thread_cpu_pct",
           "p99_thread_cpu_pct", "aggregate_core_eq", "sustained_high_s",
-          "longTaskTotal", "longTaskCount", "hung", "n"]
+          "longTaskTotal", "longTaskCount", "longtaskSupported", "hung", "n"]
     write_csv(os.path.join(args.out_dir, "revision-metrics.csv"), metrics_rows, mh)
     with open(os.path.join(args.out_dir, "revision-metrics.jsonl"), "w", encoding="utf-8") as f:
         for r in metrics_rows:

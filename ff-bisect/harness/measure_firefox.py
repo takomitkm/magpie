@@ -6,8 +6,10 @@ served page, and records:
 
   - Navigation timings (navigationStart, responseStart, domContentLoaded,
     load, firstContentfulPaint, largestContentfulPaint, document.fonts.ready)
-  - Main-thread responsiveness (long tasks via PerformanceObserver, a
-    requestAnimationFrame heartbeat, max rAF gap, responsiveness probes)
+  - Main-thread responsiveness (long tasks via PerformanceObserver when
+    supported, a requestAnimationFrame heartbeat, max rAF gap,
+    responsiveness probes). Firefox does NOT implement PerformanceLongTaskTiming,
+    so longTaskTotal is null and longtaskSupported is false there.
   - Per-thread CPU utilization of the Firefox process tree (psutil),
     sampled at a fixed interval
   - Page structure facts (DOM nodes, #wall descendants, row counts,
@@ -163,9 +165,11 @@ class CpuSampler(threading.Thread):
             }
         # Process-level aggregate (all samples): per-PID cpu over time.
         # Sample format: (wall_ts, {pid: (user, sys, threads|None)}).
+        # Slice to the navigation window so browser-startup CPU is excluded.
+        win = [s for s in self.samples if s[0] >= wall_start - 0.2 and s[0] <= wall_end + 0.2]
         proc_series = defaultdict(list)  # pid -> [(t, cpu)]
         thread_series = defaultdict(list)  # (pid,tid) -> [(t, cpu)]
-        for (ts, snap) in self.samples:
+        for (ts, snap) in win:
             for pid, (u, s, thr) in snap.items():
                 proc_series[pid].append((ts, u + s))
                 if thr:
@@ -304,7 +308,7 @@ class FirefoxRunner:
 # ---------------------------------------------------------------------------
 INSTRUMENT_JS = r"""
 const done = arguments[arguments.length - 1];
-const out = { nav: {}, longTasks: [], rafGaps: [], probes: [], structure: {}, errors: [] };
+const out = { nav: {}, longTasks: [], rafGaps: [], probes: [], structure: {}, errors: [], longtaskSupported: false, longTaskTotal: null, longTaskCount: null };
 const perf = window.performance;
 try {
   const nt = perf.getEntriesByType('navigation')[0] || {};
@@ -334,14 +338,23 @@ try {
   setTimeout(() => { out.nav.lcp = lcp; }, 2000);
 } catch (e) { out.errors.push('lcp:' + e); }
 
-// Long tasks
+// Long tasks. Firefox does not implement PerformanceLongTaskTiming (the
+// "longtask" entry type), so observe() throws. Record supported=false and
+// leave longTasks empty; the reporter must not treat 0 as "no long tasks".
+let longtaskSupported = false;
 try {
   new PerformanceObserver((list) => {
     for (const e of list.getEntries()) {
       out.longTasks.push({ start: e.startTime, dur: e.duration });
     }
   }).observe({ type: 'longtask', buffered: true });
+  longtaskSupported = true;
 } catch (e) { out.errors.push('longtask:' + e); }
+out.longtaskSupported = longtaskSupported;
+out.longTaskTotal = longtaskSupported
+  ? out.longTasks.reduce((a, t) => a + t.dur, 0)
+  : null;
+out.longTaskCount = longtaskSupported ? out.longTasks.length : null;
 
 // rAF heartbeat: track gaps between frames for 5s (watchdog window)
 try {
@@ -439,6 +452,7 @@ def measure_firefox(runner, url, label, fresh_profile, out_dir):
     nav_result = {"label": label, "mode": "cold" if fresh_profile else "warm"}
     try:
         # Navigate with watchdog
+        nav_start = time.monotonic()
         driver.get(url)
         # Wait for the page to reach a settled state (up to watchdog)
         deadline = time.monotonic() + WATCHDOG_S
@@ -448,23 +462,37 @@ def measure_firefox(runner, url, label, fresh_profile, out_dir):
         nav_result.update(data)
         # Detect hung / unresponsive
         nav_result["hung"] = time.monotonic() > deadline
-        # Record wall-clock load window for CPU analysis
-        nav_result["wall_start"] = t_start
+        # Record wall-clock load window for CPU analysis. The window STARTS
+        # at navigation (not browser launch), so browser startup CPU is not
+        # attributed to the page. nav_start is monotonic; the sampler's
+        # samples are also monotonic, so they can be sliced on it.
+        nav_result["nav_start"] = nav_start
+        nav_result["nav_end"] = time.monotonic()
+        nav_result["wall_start"] = nav_start
         nav_result["wall_end"] = time.monotonic()
     except Exception as e:  # noqa: BLE001
         nav_result["error"] = str(e)
         nav_result["hung"] = True
+        nav_result["nav_end"] = time.monotonic()
+        nav_result["wall_start"] = nav_start if "nav_start" in nav_result else t_start
         nav_result["wall_end"] = time.monotonic()
     finally:
         sampler.stop()
         runner.stop()
 
-    # CPU analysis
+    # CPU analysis, bounded to the navigation window (excludes browser
+    # startup). The sampler keeps all samples; analyze() slices by wall time.
     cpu = sampler.analyze(label, nav_result.get("wall_start", t_start), nav_result.get("wall_end", time.monotonic()))
     nav_result["cpu"] = cpu
-    # Attach raw samples for the artifact (compressed later).
+    # Attach raw samples for the artifact (compressed later). Keep the
+    # samples within the navigation window so browser-startup CPU is not in
+    # the artifact either.
     raw = []
+    wstart = nav_result.get("wall_start", t_start)
+    wend = nav_result.get("wall_end", time.monotonic())
     for (ts, snap) in sampler.samples:
+        if ts < wstart or ts > wend:
+            continue
         for pid, (u, s, thr) in snap.items():
             raw.append({"t": round(ts - t_start, 4), "pid": pid, "user": round(u, 6),
                         "sys": round(s, 6),

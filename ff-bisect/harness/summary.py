@@ -11,6 +11,7 @@ import csv
 import json
 import os
 import statistics
+import sys
 
 
 def load_csv(path):
@@ -213,7 +214,10 @@ def main():
 
     with open(os.path.join(args.out_dir, "summary.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    print(f"wrote summary.md ({len(lines)} lines)")
+    # Writes the report to the file directly; the caller must NOT redirect
+    # stdout (a "wrote summary.md" line on stdout would pollute the report
+    # when the workflow does `> out/summary.md`).
+    print("wrote summary.md", file=sys.stderr)
 
 
 if __name__ == "__main__":

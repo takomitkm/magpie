@@ -6,15 +6,18 @@ Firefox rendering regression) or GOOD (clearly responsive), using the
 frozen-data renderer track so that data-volume growth is not confused with
 renderer regressions.
 
-Severe-regression criteria (a revision is BAD when at least 2 of 3
-fresh-profile runs satisfy ANY of these on the frozen-data default route):
-  - peak_thread_cpu_pct >= 50 (a single Firefox thread near/at full CPU)
+Severe-regression criteria (a revision is BAD when the frozen-data default
+route's median representative row meets ANY of these):
   - load_ms >= 2000
   - maxRafGap_ms >= 500 (main-thread stall)
-  - longTaskTotal_ms >= 1500
-  - domNodes >= 20000 (large static DOM)
-A revision is GOOD when NONE of the runs satisfies any criterion and load
-is clearly fast (< 1000 ms median).
+  - longTaskTotal_ms >= 1500   (null on Firefox: no Long Tasks API, so it
+    contributes no evidence — not 0, not a GOOD signal)
+The original peak_thread_cpu_pct >= 50 criterion is NOT used: the peak
+included browser startup (a blank page measured 94%), so it is not a
+renderer-stall signal. domNodes >= 20000 is NOT used either: under the
+frozen snapshot it is a constant structural size, not a regression.
+A revision is GOOD when NONE of the runs meets any criterion and load is
+clearly fast (< 1000 ms median).
 
 Inconclusive/unbuildable revisions are skipped, not forced into a class.
 
@@ -31,11 +34,9 @@ import statistics
 
 
 CRITERIA = {
-    "peak_thread_cpu_pct": 50.0,
     "load": 2000.0,
     "maxRafGap": 500.0,
     "longTaskTotal": 1500.0,
-    "domNodes": 20000,
 }
 
 
@@ -61,6 +62,8 @@ def classify(metrics):
             reasons.append("hung=True (never settled)")
         for k, thr in CRITERIA.items():
             v = r.get(k)
+            # longTaskTotal is null on Firefox (no Long Tasks API). A null
+            # value is "no evidence", not 0 — it must not satisfy >= thr.
             if v is not None and v >= thr:
                 reasons.append(f"{k}={v:.1f}>= {thr}")
         if reasons:
@@ -183,7 +186,7 @@ def main():
         "first_bad": first_bad,
         "non_monotonic": nonmono,
         "bad_candidate_initial": args.bad_candidate,
-        "method": "frozen-data (Track B) binary predicate, >=2 of 3 fresh runs meeting severe criteria",
+        "method": "frozen-data (Track B) predicate: load>=2000ms OR maxRafGap>=500ms OR longTaskTotal>=1500ms (null=unsupported on Firefox); peak CPU and domNodes are NOT used",
     }
     with open(os.path.join(args.out_dir, "bisect-result.json"), "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)
