@@ -169,7 +169,9 @@ jobs:
 
       - name: Filter historical tags
         run: |
-          bash fork/ff-bisect/harness/filter_tags.sh "${{ matrix.rev }}" provenance.json
+          # filter_tags.sh runs git commands and must be inside the clone.
+          cd upstream
+          bash ../fork/ff-bisect/harness/filter_tags.sh "${{ matrix.rev }}" provenance.json
 
       - name: Set up Node
         uses: actions/setup-node@v4
