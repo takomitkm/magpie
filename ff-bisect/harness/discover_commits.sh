@@ -25,6 +25,10 @@ REPO="$1"
 START="$2"
 END="$3"
 OUT="$4"
+# Resolve OUT to absolute before cd-ing into REPO: the outputs are written
+# via "$OUT/..." after the cd, so a relative OUT would be resolved under
+# REPO's cwd and the writes would fail (dir not created there).
+OUT="$(cd "$(dirname "$OUT")" && pwd)/$(basename "$OUT")"
 mkdir -p "$OUT"
 
 # The contributors-page-relevant paths.
