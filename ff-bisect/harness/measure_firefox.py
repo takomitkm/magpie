@@ -358,15 +358,13 @@ out.longTaskCount = longtaskSupported ? out.longTasks.length : null;
 
 // rAF heartbeat: track gaps between frames for 5s (watchdog window)
 try {
-  let last = 0, maxGap = 0;
+  let last = 0;
   const tick = (t) => {
-    if (last) maxGap = Math.max(maxGap, t - last);
+    if (last) out.rafGaps.push(t - last);
     last = t;
-    out.rafGaps.push(t);
     if (t < 5000) requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
-  setTimeout(() => { out.nav.maxRafGap = maxGap; }, 5100);
 } catch (e) { out.errors.push('raf:' + e); }
 
 // Responsiveness probes: measure event-loop latency at intervals
@@ -409,8 +407,13 @@ setTimeout(() => {
   } catch (e) { out.errors.push('structure:' + e); }
 }, 3000);
 
-// Return after the settle window
-setTimeout(() => { done(JSON.stringify(out)); }, 5100);
+// Return after the settle window. maxRafGap is computed here from the
+// collected rafGaps deltas (NOT via a racing setTimeout), so it always
+// reflects the largest actual frame gap within the heartbeat window.
+setTimeout(() => {
+  out.nav.maxRafGap = out.rafGaps.length ? Math.max(...out.rafGaps) : 0;
+  done(JSON.stringify(out));
+}, 5100);
 """
 
 
