@@ -28,9 +28,9 @@ on:
         required: true
         default: "2026-12-16"
       firefox_version:
-        description: "Firefox version (major)"
+        description: "Firefox full version (e.g. 162.0.1; must be the full release, not the major, for setup-firefox to find the installer)"
         required: true
-        default: "162"
+        default: "162.0.1"
       repeats:
         description: "Independent cold-profile repetitions per revision"
         required: true
