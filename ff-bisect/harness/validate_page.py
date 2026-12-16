@@ -114,7 +114,11 @@ def main():
         problems.append(f"expected full table (>1000 rows), got {facts['wallRows']}")
     if not facts["title"]:
         problems.append("no <title>")
-    if not facts["hasReplayDiv"]:
+    # The replay div was added to the page LATER than the wall. An early
+    # wall page (pre-replay feature) is a valid historical wall: it has a
+    # full static table in #wall but no #replay. Only require replay when
+    # there is no wall table (the pre-wall/absent case is handled above).
+    if not facts["hasReplayDiv"] and not facts["wallInjected"]:
         problems.append("no replay div")
 
     facts["valid"] = not problems
