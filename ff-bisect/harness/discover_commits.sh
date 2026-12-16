@@ -94,8 +94,10 @@ while IFS='|' read -r sha adate cdate subject; do
 done < "$OUT/window_commits.txt"
 
 # Unique page-relevant revisions (those touching page paths, deduped by fingerprint).
-# Keep the FIRST commit of each unique fingerprint among touching commits.
-awk -F'|' '$6=="yes"{print $1" "$5}' "$OUT/commit-index.csv" | sort -k2,2 -u -t' ' | awk '{print $1}' > "$OUT/page-revisions.txt"
+# Keep the FIRST commit of each unique fingerprint among touching commits, in
+# CHRONOLOGICAL order (the commit-index walk is oldest-first). Using sort -u
+# on the fingerprint would reorder by hash string, breaking the bisect.
+awk -F'|' '$6=="yes" && !seen[$5]++ {print $1}' "$OUT/commit-index.csv" > "$OUT/page-revisions.txt"
 awk -F'|' '$6=="yes"{print $1}' "$OUT/commit-index.csv" > "$OUT/rel_shas.txt"
 
 echo "discover: window_commits=$(wc -l < "$OUT/window_commits.txt") rel_commits=$(wc -l < "$OUT/rel_commits.txt") unique_page_revisions=$(wc -l < "$OUT/page-revisions.txt")"
