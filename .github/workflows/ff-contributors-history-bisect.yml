@@ -190,6 +190,7 @@ jobs:
           python -m pip install --quiet psutil selenium==4.55.0
 
       - name: Install Firefox
+        id: install_firefox
         uses: browser-actions/setup-firefox@v1
         with:
           firefox-version: "${{ inputs.firefox_version }}"
@@ -199,7 +200,9 @@ jobs:
         run: |
           curl -sL -o geckodriver.zip \
             "https://github.com/mozilla/geckodriver/releases/download/v0.36.0/geckodriver-v0.36.0-win64.zip"
-          unzip -o geckodriver.zip -d "${{ github.workspace }}"
+          # Git Bash on windows-latest has no unzip; extract with Python.
+          # The runner cwd is the workspace, so geckodriver.exe lands there.
+          python -c "import zipfile; zipfile.ZipFile('geckodriver.zip').extractall('.')"
           echo "${{ github.workspace }}" >> "$GITHUB_PATH"
 
       - name: Build historical page (credits-cli.mjs wall)
@@ -229,7 +232,19 @@ jobs:
         id: ff
         shell: bash
         run: |
-          if [ -n "$FIREFOX_BIN" ]; then echo "path=$FIREFOX_BIN"; elif [ -f "/c/Program Files/Mozilla Firefox/firefox.exe" ]; then echo "path=/c/Program Files/Mozilla Firefox/firefox.exe"; else echo "path=$(which firefox || which firefox.exe || echo MISSING)"; fi >> "$GITHUB_OUTPUT"
+          # Prefer the path reported by setup-firefox (firefox-path output).
+          FF_PATH="${{ steps.install_firefox.outputs.firefox-path }}"
+          # Normalize backslashes so Git Bash's -f and Python both accept it.
+          FF_PATH="${FF_PATH//\\//}"
+          if [ -n "$FF_PATH" ] && [ -f "$FF_PATH" ]; then
+            echo "path=$FF_PATH"
+          elif [ -n "$FIREFOX_BIN" ]; then
+            echo "path=$FIREFOX_BIN"
+          elif [ -f "/c/Program Files/Mozilla Firefox/firefox.exe" ]; then
+            echo "path=/c/Program Files/Mozilla Firefox/firefox.exe"
+          else
+            echo "path=$(which firefox || which firefox.exe || echo MISSING)"
+          fi >> "$GITHUB_OUTPUT"
 
       - name: Measure in Firefox (Track A default route)
         shell: bash
@@ -324,6 +339,7 @@ jobs:
           python -m pip install --quiet psutil selenium==4.55.0
 
       - name: Install Firefox
+        id: install_firefox
         uses: browser-actions/setup-firefox@v1
         with:
           firefox-version: "${{ inputs.firefox_version }}"
@@ -333,7 +349,9 @@ jobs:
         run: |
           curl -sL -o geckodriver.zip \
             "https://github.com/mozilla/geckodriver/releases/download/v0.36.0/geckodriver-v0.36.0-win64.zip"
-          unzip -o geckodriver.zip -d "${{ github.workspace }}"
+          # Git Bash on windows-latest has no unzip; extract with Python.
+          # The runner cwd is the workspace, so geckodriver.exe lands there.
+          python -c "import zipfile; zipfile.ZipFile('geckodriver.zip').extractall('.')"
           echo "${{ github.workspace }}" >> "$GITHUB_PATH"
 
       - name: Download frozen snapshot
@@ -354,7 +372,19 @@ jobs:
         id: ff
         shell: bash
         run: |
-          if [ -n "$FIREFOX_BIN" ]; then echo "path=$FIREFOX_BIN"; elif [ -f "/c/Program Files/Mozilla Firefox/firefox.exe" ]; then echo "path=/c/Program Files/Mozilla Firefox/firefox.exe"; else echo "path=$(which firefox || which firefox.exe || echo MISSING)"; fi >> "$GITHUB_OUTPUT"
+          # Prefer the path reported by setup-firefox (firefox-path output).
+          FF_PATH="${{ steps.install_firefox.outputs.firefox-path }}"
+          # Normalize backslashes so Git Bash's -f and Python both accept it.
+          FF_PATH="${FF_PATH//\\//}"
+          if [ -n "$FF_PATH" ] && [ -f "$FF_PATH" ]; then
+            echo "path=$FF_PATH"
+          elif [ -n "$FIREFOX_BIN" ]; then
+            echo "path=$FIREFOX_BIN"
+          elif [ -f "/c/Program Files/Mozilla Firefox/firefox.exe" ]; then
+            echo "path=/c/Program Files/Mozilla Firefox/firefox.exe"
+          else
+            echo "path=$(which firefox || which firefox.exe || echo MISSING)"
+          fi >> "$GITHUB_OUTPUT"
 
       - name: Measure frozen renderer in Firefox
         shell: bash
