@@ -55,6 +55,10 @@ def classify(metrics):
     all_reasons = []
     for r in runs:
         reasons = []
+        # A run that never settled within the watchdog (hung) is itself the
+        # severe regression (the page froze). It also has no nav timings.
+        if r.get("hung"):
+            reasons.append("hung=True (never settled)")
         for k, thr in CRITERIA.items():
             v = r.get(k)
             if v is not None and v >= thr:
@@ -62,13 +66,34 @@ def classify(metrics):
         if reasons:
             bad_runs += 1
             all_reasons.append(reasons)
-    if bad_runs >= 2:
+    # The aggregate produces ONE representative row per (revision, route,
+    # mode) — the median across repeats (hung = any repeat hung). So a
+    # single bad representative row (hung OR any severe criterion) marks the
+    # revision BAD.
+    if bad_runs >= 1:
         return "BAD", all_reasons[0]
     # GOOD if clearly responsive: median load < 1000 and no run meets criteria.
     loads = [r.get("load") for r in runs if r.get("load") is not None]
     if loads and statistics.median(loads) < 1000 and bad_runs == 0:
         return "GOOD", []
     return "INCONCLUSIVE", [f"bad_runs={bad_runs}/{len(runs)} median_load={statistics.median(loads) if loads else '?'}"]
+
+
+NUMERIC_FIELDS = ["load", "domContentLoaded", "responseStart", "paint_first-contentful-paint",
+                  "lcp", "fontsReady", "maxRafGap", "peak_thread_cpu_pct", "p95_thread_cpu_pct",
+                  "p99_thread_cpu_pct", "aggregate_core_eq", "sustained_high_s",
+                  "longTaskTotal", "longTaskCount"]
+
+
+def _num(row, k):
+    """Coerce a CSV field to float (CSV reader yields strings)."""
+    v = row.get(k)
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def build_sequence(results_dir):
@@ -78,6 +103,11 @@ def build_sequence(results_dir):
     if os.path.exists(mp):
         with open(mp, encoding="utf-8") as f:
             for row in csv.DictReader(f):
+                for k in NUMERIC_FIELDS:
+                    row[k] = _num(row, k)
+                # CSV yields "True"/"False" strings; normalize to real bool.
+                if "hung" in row:
+                    row["hung"] = str(row["hung"]).strip().lower() in ("true", "1", "yes")
                 metrics.append(row)
     # Group by revision, keep only trackB default cold.
     by_rev = {}
