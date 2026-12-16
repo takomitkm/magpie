@@ -225,6 +225,10 @@ jobs:
             fi
             sleep 1
           done
+          if ! curl -s -o /dev/null "http://127.0.0.1:8090/docs/zh/contributors"; then
+            echo "serve failed to start; serve.log:"; cat serve.log 2>/dev/null || true
+            exit 1
+          fi
 
       - name: Validate page structure
         shell: bash
@@ -364,13 +368,16 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: frozen-snapshot
-          path: /tmp/frozen
+          # Use an absolute Windows path: serve_frozen.mjs resolves it with
+          # Node (a Git Bash /tmp would be misinterpreted as <drive>:\tmp).
+          path: ${{ runner.temp }}/frozen
 
       - name: Serve frozen snapshot with this revision's renderer
         shell: bash
         run: |
+          FROZEN="$RUNNER_TEMP/frozen"
           node fork/ff-bisect/harness/serve_frozen.mjs \
-            "$(pwd -W 2>/dev/null || pwd)/upstream/site" /tmp/frozen 8091 > serve.log 2>&1 &
+            "$(pwd -W 2>/dev/null || pwd)/upstream/site" "$FROZEN" 8091 > serve.log 2>&1 &
           echo $! > serve.pid
           # Wait for the port instead of a fixed sleep: the server listens
           # immediately (walls are built lazily on first request), but a
@@ -381,6 +388,12 @@ jobs:
             fi
             sleep 1
           done
+          # Fail loudly if the server never came up (was silently hanging
+          # before, causing the browser to get connectionFailure).
+          if ! curl -s -o /dev/null "http://127.0.0.1:8091/docs/zh/contributors"; then
+            echo "serve_frozen failed to start; serve.log:"; cat serve.log 2>/dev/null || true
+            exit 1
+          fi
 
       - name: Find Firefox binary
         id: ff
