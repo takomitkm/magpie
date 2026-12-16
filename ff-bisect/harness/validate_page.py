@@ -75,6 +75,10 @@ def main():
     ap.add_argument("--rows-min", type=int, default=0, help="minimum wall rows")
     ap.add_argument("--expect-virtualized", action="store_true", help="expect lean head (<=50 rows)")
     ap.add_argument("--expect-full", action="store_true", help="expect full static table (>1000 rows)")
+    ap.add_argument("--allow-absent", action="store_true",
+                    help="classify a page with no replay div and no wall as "
+                         "page_absent (valid, e.g. a revision that predates "
+                         "the contributors wall) instead of failing")
     args = ap.parse_args()
 
     try:
@@ -86,6 +90,19 @@ def main():
 
     facts = extract(s)
     problems = []
+    absent = (not facts["hasReplayDiv"]) and (facts["wallRows"] < 0) and not facts["wallInjected"]
+    if args.allow_absent and absent:
+        # The revision predates the contributors wall (no replay, no wall
+        # table). This is a valid historical state, not a measurement
+        # failure: the page is simply absent of the feature.
+        facts["absent"] = True
+        facts["valid"] = True
+        facts["problems"] = []
+        facts["name"] = args.name
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump(facts, f, indent=2, ensure_ascii=False)
+        print(f"validate ABSENT [{args.name}]: no replay div and no wall (pre-wall revision)")
+        return 0
 
     if args.require_wall and not facts["wallInjected"]:
         problems.append("#wall not injected with a table")
