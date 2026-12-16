@@ -119,7 +119,19 @@ def build_sequence(results_dir):
     for rev, ms in by_rev.items():
         cls, reasons = classify([m for m in ms if m.get("route", "default") in ("default", "", "default-")])
         seq.append((rev, cls, reasons))
-    seq.sort(key=lambda x: x[0])
+    # Order chronologically when the discover wrote revision-order.txt (it
+    # walks commits oldest-first); otherwise fall back to SHA sort (not
+    # chronological, but deterministic).
+    order_path = os.path.join(results_dir, "revision-order.txt")
+    order = []
+    if os.path.exists(order_path):
+        with open(order_path, encoding="utf-8") as f:
+            order = [l.strip() for l in f if l.strip()]
+    if order:
+        pos = {sha: i for i, sha in enumerate(order)}
+        seq.sort(key=lambda x: pos.get(x[0], 1 << 30))
+    else:
+        seq.sort(key=lambda x: x[0])
     return seq
 
 

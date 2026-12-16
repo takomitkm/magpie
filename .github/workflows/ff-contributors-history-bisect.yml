@@ -468,10 +468,20 @@ jobs:
           path: results/trackB
           merge-multiple: true
 
+      - name: Download discovery (revision order)
+        uses: actions/download-artifact@v4
+        with:
+          name: discovery
+          path: results/discovery
+
       - name: Aggregate metrics
         shell: bash
         run: |
           python ff-bisect/harness/aggregate.py results out
+          # Record the chronological revision order (discover walks commits
+          # oldest-first) so bisect_run can order the sequence by date, not
+          # by SHA (which is not chronological).
+          cp results/discovery/page-revisions.txt out/revision-order.txt
 
       - name: Run git bisect on aggregate metrics
         shell: bash
