@@ -43,6 +43,10 @@ on:
         description: "Max parallel build/measure jobs"
         required: false
         default: "4"
+      gh_token_secret:
+        description: "Name of a repo secret holding a temporary Fine-grained PAT (blank = use the auto GITHUB_TOKEN). The token is used ONLY by the collect job; build jobs never get it."
+        required: false
+        default: ""
 
 run-name: "ff-contributors-bisect ${{ inputs.start_date }}..${{ inputs.end_date }} ff${{ inputs.firefox_version }}"
 
@@ -59,10 +63,66 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------
+  # 0. Identity data collection (token ISOLATED to this job)
+  # ---------------------------------------------------------------------
+  collect:
+    name: "0. Collect identity caches"
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout fork (workflow + harness)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          path: fork
+
+      - name: Clone upstream at the frozen-data revision
+        run: |
+          git clone --filter=blob:none --no-checkout \
+            "https://github.com/${UPSTREAM_REPO}.git" upstream
+          cd upstream
+          git checkout 4aa95364d7de49ac22d77f0ee40be149c19db13a
+
+      - name: Collect identity caches (token only in this step)
+        # The token is read from $GITHUB_CREDENTIALS (mapped from the secret
+        # below) and is NEVER written to a file, log or artifact. The build
+        # jobs that consume cache.json have NO token. If gh_token_secret is
+        # blank, the auto GITHUB_TOKEN is used (read-only: contents: read).
+        env:
+          GITHUB_CREDENTIALS: ${{ secrets[inputs.gh_token_secret] || secrets.GITHUB_TOKEN }}
+        run: |
+          python fork/ff-bisect/harness/collect_data.py \
+            --magpie upstream --out identity-cache
+
+      - name: Verify no token leaked into the artifact
+        run: |
+          # cache.json / manifest.json must not contain the token or a
+          # "bearer"/"Authorization" header value.
+          if grep -rIl "ghp_\|gho_\|github_pat_\|bearer " identity-cache/ ; then
+            echo "TOKEN-LIKE STRING FOUND IN ARTIFACT"; exit 1
+          fi
+          echo "no token-like string in identity-cache"
+
+      - name: Upload identity caches
+        uses: actions/upload-artifact@v4
+        with:
+          name: identity-cache
+          path: identity-cache/
+          if-no-files-found: error
+
+      - name: Summary
+        run: |
+          {
+            echo "### Identity cache collection"
+            echo "- manifest: $(cat identity-cache/manifest.json)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------
   # 1. Historical commit discovery
   # ---------------------------------------------------------------------
   discover:
     name: "1. Discover commits"
+    needs: collect
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -117,15 +177,29 @@ jobs:
             echo "- Unique page revisions (by fingerprint): $(wc -l < discovery-out/page-revisions.txt)"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Download identity caches (token-free build)
+        uses: actions/download-artifact@v4
+        with:
+          name: identity-cache
+          path: identity-cache/
+
       - name: Build frozen snapshot (last full-wall revision before virtualization)
         shell: bash
         run: |
           # The frozen data comes from the commit just before 8d91dd01b98a
-          # (the pre-virtualization full wall). Build it once here.
+          # (the pre-virtualization full wall). Build it once here, token-free
+          # but COMPLETE: the identity caches (issueAuthors/commitAuthors/
+          # xAccounts/discordAccounts) are seeded as the build's "before"
+          # so credits-cli.mjs never needs a token and leaves no one out.
           cd upstream
           git checkout 4aa95364d7de49ac22d77f0ee40be149c19db13a
           cd site
+          python ../../fork/ff-bisect/harness/seed_caches.py \
+            --cache ../../identity-cache/cache.json \
+            --out public/contributors.json \
+            --head "$(git rev-parse HEAD)"
           node credits-cli.mjs wall 2>&1 | tee frozen-build.log
+          test -f public/contributors.json || { echo "build failed: no contributors.json"; exit 1; }
           mkdir -p frozen
           cp public/contributors.json frozen/
           cp public/contributors/replay.json frozen/
@@ -205,16 +279,39 @@ jobs:
           python -c "import zipfile; zipfile.ZipFile('geckodriver.zip').extractall('.')"
           echo "${{ github.workspace }}" >> "$GITHUB_PATH"
 
+      - name: Download identity caches (token-free build)
+        uses: actions/download-artifact@v4
+        with:
+          name: identity-cache
+          path: identity-cache/
+
       - name: Build historical page (credits-cli.mjs wall)
         shell: bash
         run: |
           cd upstream/site
+          # A revision before the contributors wall has no `wall` command
+          # (credits-cli.mjs is `thanks` only). That is a valid historical
+          # state: mark it page_absent, don't fail the job.
+          if ! grep -q "wall" credits-cli.mjs; then
+            echo "PAGE_ABSENT: no wall command in credits-cli.mjs"
+            mkdir -p out
+            echo '{"absent": true, "reason": "no wall command in credits-cli.mjs", "revision": "${{ matrix.rev }}"}' > out/page-absent.json
+            exit 0
+          fi
+          # Seed the identity caches so the build runs token-free and
+          # complete (no one left out).
+          python ../../fork/ff-bisect/harness/seed_caches.py \
+            --cache ../../identity-cache/cache.json \
+            --out public/contributors.json \
+            --head "$(git rev-parse HEAD)"
           node credits-cli.mjs wall 2>&1 | tee build.log
           test -f public/contributors.json || { echo "build failed: no contributors.json"; exit 1; }
 
       - name: Start local serving harness
         shell: bash
         run: |
+          # Skip serving for a page_absent revision (no wall command).
+          if [ -f out/page-absent.json ]; then echo "page absent; skipping serve"; exit 0; fi
           node fork/ff-bisect/harness/serve.mjs \
             "$(pwd -W 2>/dev/null || pwd)/upstream/site/public" 8090 > serve.log 2>&1 &
           echo $! > serve.pid
@@ -233,10 +330,11 @@ jobs:
       - name: Validate page structure
         shell: bash
         run: |
+          if [ -f out/page-absent.json ]; then echo "page absent; skipping validate"; exit 0; fi
           curl -s -o page.html "http://127.0.0.1:8090/docs/zh/contributors"
           python fork/ff-bisect/harness/validate_page.py \
             --html page.html --json page-structure.json --name "rev-${{ matrix.rev }}" \
-            --require-wall
+            --require-wall --allow-absent
 
       - name: Find Firefox binary
         id: ff
@@ -257,6 +355,7 @@ jobs:
           fi >> "$GITHUB_OUTPUT"
 
       - name: Measure in Firefox (Track A default route)
+        if: ${{ !hashFiles('out/page-absent.json') }}
         shell: bash
         run: |
           python fork/ff-bisect/harness/measure_firefox.py \
@@ -270,6 +369,7 @@ jobs:
             --raw-samples-jsonl out/cpu-samples-trackA.jsonl
 
       - name: Measure in Firefox (Track A ?all=1)
+        if: ${{ !hashFiles('out/page-absent.json') }}
         shell: bash
         run: |
           python fork/ff-bisect/harness/measure_firefox.py \
