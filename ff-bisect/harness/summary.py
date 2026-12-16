@@ -36,8 +36,16 @@ def load_jsonl(path):
 
 
 def med(vals):
-    vals = [v for v in vals if v is not None]
-    return statistics.median(vals) if vals else None
+    """Median of numeric values; CSV reader yields strings, so coerce."""
+    nums = []
+    for v in vals:
+        if v is None or v == "":
+            continue
+        try:
+            nums.append(float(v))
+        except (TypeError, ValueError):
+            continue
+    return statistics.median(nums) if nums else None
 
 
 def fmt(v, nd=1):
@@ -54,7 +62,12 @@ def main():
     args = ap.parse_args()
 
     metrics = load_csv(os.path.join(args.out_dir, "revision-metrics.csv"))
-    load_jsonl(os.path.join(args.out_dir, "page-structure.jsonl"))
+    structure = load_jsonl(os.path.join(args.out_dir, "page-structure.jsonl"))
+    # Structure facts per (track, revision, route): last row wins (they are
+    # identical across repeats).
+    struct = {}
+    for s in structure:
+        struct[(s.get("track"), s.get("revision"), s.get("route"))] = s
     bisect = {}
     bj = os.path.join(args.out_dir, "bisect-result.json")
     if os.path.exists(bj):
@@ -73,6 +86,10 @@ def main():
     a_all1 = group("trackA", "all1", "cold")
     b_default = group("trackB", "default", "cold")
 
+    def st_fact(track, rev, route, key):
+        s = struct.get((track, rev, route))
+        return s.get(key) if s else None
+
     lines = []
     w = lines.append
 
@@ -82,11 +99,11 @@ def main():
     w("")
     if a_default:
         for rev, ms in sorted(a_default.items()):
-            m = ms[0]
+            dn = st_fact("trackA", rev, "default", "domNodes")
             w(f"- Revision `{rev[:12]}`: load={fmt(med([x.get('load') for x in ms]))}ms, "
               f"FCP={fmt(med([x.get('paint_first-contentful-paint') for x in ms]))}ms, "
               f"peak CPU={fmt(med([x.get('peak_thread_cpu_pct') for x in ms]))}%, "
-              f"DOM nodes={fmt(m.get('domNodes'), 0) if m.get('domNodes') else 'n/a'}")
+              f"DOM nodes={fmt(dn, 0) if dn else 'n/a'}")
     else:
         w("- No Track A default-route measurements recorded.")
     w("")
@@ -99,7 +116,17 @@ def main():
 
     w("## Question 3: Does the page built from upstream historical source differ structurally from the current fork test page?")
     w("")
-    w("- Historical full wall (pre-virtualization): ~3.5 MB SSR HTML, 82k+ DOM nodes, 79 `.cw-part` tables.")
+    # Report the actual measured structural range from the historical pages.
+    dns = [st_fact("trackA", rev, "default", "domNodes") for rev in a_default]
+    cws = [st_fact("trackA", rev, "default", "cwPart") for rev in a_default]
+    dns = [d for d in dns if d]
+    cws = [c for c in cws if c]
+    if dns and cws:
+        w(f"- Historical full wall (pre-virtualization, measured): "
+          f"{min(dns)}-{max(dns)} DOM nodes, {min(cws)}-{max(cws)} `.cw-part` tables "
+          f"(all pre-virtualization revisions render a full static wall).")
+    else:
+        w("- Historical full wall (pre-virtualization): ~3.5 MB SSR HTML, 82k+ DOM nodes, 79 `.cw-part` tables.")
     w("- Virtualized page (8d91dd01b98a+): ~49 KB lean head, 374 initial DOM nodes, `wall.json` + 15-30 mounted rows.")
     w("")
 
@@ -117,9 +144,10 @@ def main():
     w("## Question 5: What was the page structure immediately before and after that commit?")
     w("")
     for rev, ms in sorted(a_default.items()):
-        m = ms[0]
-        w(f"- `{rev[:12]}`: DOM={fmt(m.get('domNodes'), 0)}, wallRows={fmt(m.get('wallRows'), 0)}, "
-          f"cwParts={fmt(m.get('cwPart'), 0)}, replayCanvases={fmt(m.get('replayCanvas'), 0)}")
+        w(f"- `{rev[:12]}`: DOM={fmt(st_fact('trackA', rev, 'default', 'domNodes'), 0)}, "
+          f"wallRows={fmt(st_fact('trackA', rev, 'default', 'wallRows'), 0)}, "
+          f"cwParts={fmt(st_fact('trackA', rev, 'default', 'cwPart'), 0)}, "
+          f"replayCanvases={fmt(st_fact('trackA', rev, 'default', 'replayCanvas'), 0)}")
     w("")
 
     w("## Question 6: How much did FCP, DCL, Load and font readiness change?")
@@ -164,7 +192,7 @@ def main():
         for rev, ms in sorted(a_all1.items()):
             w(f"- `{rev[:12]}` ?all=1: load={fmt(med([x.get('load') for x in ms]))}ms, "
               f"peak CPU={fmt(med([x.get('peak_thread_cpu_pct') for x in ms]))}%, "
-              f"DOM={fmt(ms[0].get('domNodes'), 0)}")
+              f"DOM={fmt(st_fact('trackA', rev, 'all1', 'domNodes'), 0)}")
     else:
         w("- No ?all=1 Track A measurements recorded.")
     w("")

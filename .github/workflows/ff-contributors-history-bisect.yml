@@ -218,7 +218,13 @@ jobs:
           node fork/ff-bisect/harness/serve.mjs \
             "$(pwd -W 2>/dev/null || pwd)/upstream/site/public" 8090 > serve.log 2>&1 &
           echo $! > serve.pid
-          sleep 3
+          # Wait for the port instead of a fixed sleep (robustness).
+          for i in $(seq 1 60); do
+            if curl -s -o /dev/null "http://127.0.0.1:8090/docs/zh/contributors"; then
+              echo "serve ready after ${i}s"; break
+            fi
+            sleep 1
+          done
 
       - name: Validate page structure
         shell: bash
@@ -366,7 +372,15 @@ jobs:
           node fork/ff-bisect/harness/serve_frozen.mjs \
             "$(pwd -W 2>/dev/null || pwd)/upstream/site" /tmp/frozen 8091 > serve.log 2>&1 &
           echo $! > serve.pid
-          sleep 3
+          # Wait for the port instead of a fixed sleep: the server listens
+          # immediately (walls are built lazily on first request), but a
+          # slow runner/import could still delay the bind.
+          for i in $(seq 1 60); do
+            if curl -s -o /dev/null "http://127.0.0.1:8091/docs/zh/contributors"; then
+              echo "serve_frozen ready after ${i}s"; break
+            fi
+            sleep 1
+          done
 
       - name: Find Firefox binary
         id: ff
@@ -449,7 +463,10 @@ jobs:
       - name: Run git bisect on aggregate metrics
         shell: bash
         run: |
-          python ff-bisect/harness/bisect_run.py results out/bisect 2>&1 | tee out/bisect-log.txt
+          # aggregate.py writes revision-metrics.csv into out/; bisect reads
+          # it from there and writes bisect-result.json + bisect-log.txt back
+          # into out/ (summary.py reads them from the same dir).
+          python ff-bisect/harness/bisect_run.py out out
 
       - name: Build final summary
         shell: bash

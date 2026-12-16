@@ -28,7 +28,10 @@ import statistics
 def load_results(results_dir):
     """Return {track: {rev: {route: {mode: [measurement dicts]}}}}."""
     out = {"trackA": {}, "trackB": {}}
-    for fp in sorted(glob.glob(os.path.join(results_dir, "*.json"))):
+    # The workflow downloads trackA-*/trackB-* artifacts into per-track
+    # subdirectories (results/trackA, results/trackB), so the per-revision
+    # JSONs live at least one level down. Glob recursively.
+    for fp in sorted(glob.glob(os.path.join(results_dir, "**", "*.json"), recursive=True)):
         try:
             with open(fp, encoding="utf-8") as f:
                 d = json.load(f)

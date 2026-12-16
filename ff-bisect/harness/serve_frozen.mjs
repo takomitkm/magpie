@@ -76,12 +76,28 @@ try {
 } catch {}
 
 // Precompute the per-language wall content from frozen data using this
-// revision's render functions.
-const frozenWall = Object.fromEntries(["en", "zh", "ja"].map((l) => [l, renderWall(frozen, l)]));
-const frozenHead = renderWallHead
-  ? Object.fromEntries(["en", "zh", "ja"].map((l) => [l, renderWallHead(frozen, l)]))
-  : null;
-const frozenWallJson = typeof wallData === "function" ? Buffer.from(JSON.stringify(wallData(frozen))) : null;
+// revision's render functions. This is EXPENSIVE for a full wall (the
+// renderer builds a large HTML string per language), so it is computed
+// LAZILY on first request and memoized. The server listens immediately;
+// otherwise a slow renderWall at startup would leave the port unbound and
+// the browser would get connectionFailure when the measurement starts.
+let _frozenWall = null;
+let _frozenHead = null;
+let _frozenWallJson = null;
+function frozenWallFor(lang) {
+  if (!_frozenWall) _frozenWall = Object.fromEntries(["en", "zh", "ja"].map((l) => [l, renderWall(frozen, l)]));
+  return _frozenWall[lang] || null;
+}
+function frozenHeadFor(lang) {
+  if (!renderWallHead) return null;
+  if (!_frozenHead) _frozenHead = Object.fromEntries(["en", "zh", "ja"].map((l) => [l, renderWallHead(frozen, l)]));
+  return _frozenHead[lang] || null;
+}
+function frozenWallJsonFor() {
+  if (typeof wallData !== "function") return null;
+  if (!_frozenWallJson) _frozenWallJson = Buffer.from(JSON.stringify(wallData(frozen)));
+  return _frozenWallJson;
+}
 
 async function readUnder(root, rel) {
   const parts = rel.split("/").filter(Boolean);
@@ -99,8 +115,8 @@ async function readUnder(root, rel) {
 async function wallContent(lang, wantAll) {
   // Track B uses frozen data: prefer the revision's lean head if it has one
   // and !wantAll, else the full table. Both are built from frozen data.
-  if (!wantAll && frozenHead) return frozenHead[lang] || null;
-  return frozenWall[lang] || null;
+  if (!wantAll && renderWallHead) return frozenHeadFor(lang);
+  return frozenWallFor(lang);
 }
 
 async function handle(req, res) {
@@ -118,9 +134,10 @@ async function handle(req, res) {
     return;
   }
   if (pathname === "contributors/wall.json") {
-    if (frozenWallJson) {
+    const wj = frozenWallJsonFor();
+    if (wj) {
       res.writeHead(200, { "content-type": TYPES[".json"] });
-      res.end(frozenWallJson);
+      res.end(wj);
       return;
     }
     res.writeHead(404, { "content-type": "text/plain" });
