@@ -1,0 +1,176 @@
+#!/usr/bin/env node
+// Track B harness: serve a revision's renderer (its public/ assets) with a
+// FROZEN contributor-data snapshot, to isolate renderer-only changes from
+// data-volume growth.
+//
+// Usage:
+//   node serve_frozen.mjs <siteDir> <frozenDir> <port>
+//
+// siteDir: the revision's checkout site/ directory (its public/ holds the
+//   renderer's CSS/JS/HTML templates; its credits.mjs provides the
+//   renderWall / renderWallHead / wallData functions for that revision).
+// frozenDir: holds the frozen contributors.json + replay.json (generated
+//   once from the last pre-virtualization full-wall revision).
+//
+// Behavior:
+//   - The revision's renderWall (pre-virt) or renderWallHead (post-virt,
+//     when the revision's credits.mjs exports it) is applied to the FROZEN
+//     contributors.json and injected into #wall, matching worker.js
+//     withWall but with frozen data.
+//   - /contributors/replay.json serves the FROZEN replay.json.
+//   - /contributors/wall.json serves wallData(frozenData) when the
+//     revision supports it (post-virt).
+//   - All other assets (CSS/JS/HTML/img) come from the revision's public/.
+//
+// This isolates changes in DOM construction, CSS, layout, font handling,
+// JS execution, replay initialization, and image handling — the frozen
+// data never changes.
+
+import { createServer } from "node:http";
+import { readFile, stat } from "node:fs/promises";
+import { join, normalize, extname, resolve, sep } from "node:path";
+
+const [, , siteArg, frozenArg, portArg] = process.argv;
+const siteDir = resolve(siteArg);
+const frozenDir = resolve(frozenArg);
+const port = Number(portArg || 0);
+
+const TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".txt": "text/plain",
+  ".webp": "image/webp",
+  ".tsv": "text/tab-separated-values",
+};
+
+const WALL_PAGE = /^\/?docs\/(?:(zh|ja)\/)?contributors(?:\.html)?$/;
+
+// Load the revision's credits.mjs for its render functions.
+let credits;
+try {
+  credits = await import(`file:///${siteDir.replace(/\\/g, "/")}/credits.mjs`);
+} catch (e) {
+  console.error(`serve_frozen: cannot import credits.mjs: ${e.message}`);
+  process.exit(2);
+}
+const { renderWall, wallData } = credits;
+const renderWallHead = credits.renderWallHead || null; // may not exist pre-virt
+
+// Load the frozen data.
+let frozen;
+try {
+  frozen = JSON.parse(await readFile(join(frozenDir, "contributors.json"), "utf8"));
+} catch (e) {
+  console.error(`serve_frozen: cannot read frozen contributors.json: ${e.message}`);
+  process.exit(2);
+}
+let frozenReplay = null;
+try {
+  frozenReplay = await readFile(join(frozenDir, "replay.json"), "utf8");
+} catch {}
+
+// Precompute the per-language wall content from frozen data using this
+// revision's render functions.
+const frozenWall = Object.fromEntries(["en", "zh", "ja"].map((l) => [l, renderWall(frozen, l)]));
+const frozenHead = renderWallHead
+  ? Object.fromEntries(["en", "zh", "ja"].map((l) => [l, renderWallHead(frozen, l)]))
+  : null;
+const frozenWallJson = typeof wallData === "function" ? Buffer.from(JSON.stringify(wallData(frozen))) : null;
+
+async function readUnder(root, rel) {
+  const parts = rel.split("/").filter(Boolean);
+  const target = resolve(root, ...parts);
+  if (!(target === resolve(root) || target.startsWith(resolve(root) + sep))) return null;
+  try {
+    const st = await stat(target);
+    if (!st.isFile()) return null;
+    return await readFile(target);
+  } catch {
+    return null;
+  }
+}
+
+async function wallContent(lang, wantAll) {
+  // Track B uses frozen data: prefer the revision's lean head if it has one
+  // and !wantAll, else the full table. Both are built from frozen data.
+  if (!wantAll && frozenHead) return frozenHead[lang] || null;
+  return frozenWall[lang] || null;
+}
+
+async function handle(req, res) {
+  const u = new URL(req.url, "http://x");
+  let pathname = decodeURIComponent(u.pathname).replace(/^\/+/, "");
+
+  if (pathname === "contributors/replay.json") {
+    if (frozenReplay) {
+      res.writeHead(200, { "content-type": TYPES[".json"] });
+      res.end(frozenReplay);
+      return;
+    }
+    res.writeHead(404, { "content-type": "text/plain" });
+    res.end("not found");
+    return;
+  }
+  if (pathname === "contributors/wall.json") {
+    if (frozenWallJson) {
+      res.writeHead(200, { "content-type": TYPES[".json"] });
+      res.end(frozenWallJson);
+      return;
+    }
+    res.writeHead(404, { "content-type": "text/plain" });
+    res.end("not found");
+    return;
+  }
+
+  const m = pathname.match(WALL_PAGE);
+  if (m) {
+    const lang = m[1] || "en";
+    const wantAll = u.searchParams.get("all") === "1";
+    const wall = await wallContent(lang, wantAll);
+    const page = await readUnder(join(siteDir, "public"), extname(pathname) ? pathname : pathname + ".html");
+    if (!page) {
+      res.writeHead(404, { "content-type": "text/plain" });
+      res.end("not found");
+      return;
+    }
+    let body = page.toString("utf8");
+    if (wall) {
+      body = body.replace(/<div id="wall">[\s\S]*?<\/div>/, () => `<div id="wall">${wall}</div>`);
+    }
+    res.writeHead(200, { "content-type": TYPES[".html"] });
+    res.end(body);
+    return;
+  }
+
+  if (!pathname) pathname = "index.html";
+  let rel = pathname;
+  if (!extname(rel)) rel += ".html";
+  const buf = await readUnder(join(siteDir, "public"), rel);
+  if (!buf) {
+    res.writeHead(404, { "content-type": "text/plain" });
+    res.end("not found");
+    return;
+  }
+  res.writeHead(200, { "content-type": TYPES[extname(rel)] || "application/octet-stream" });
+  res.end(buf);
+}
+
+const server = createServer((req, res) => {
+  handle(req, res).catch((e) => {
+    console.error(`serve_frozen: error ${req.url}: ${e.message}`);
+    if (!res.headersSent) {
+      res.writeHead(500, { "content-type": "text/plain" });
+      res.end("internal error");
+    }
+  });
+});
+await new Promise((ok) => server.listen(port, "127.0.0.1", ok));
+const actual = server.address().port;
+console.log(`serve_frozen: listening on http://127.0.0.1:${actual} siteDir=${siteDir} frozenDir=${frozenDir}`);
+console.log(`PORT=${actual}`);

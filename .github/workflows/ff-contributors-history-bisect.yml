@@ -1,0 +1,428 @@
+name: FF contributors history bisect
+
+# Manually triggered experiment: reconstruct the historical Chinese
+# contributors page across upstream revisions, measure it in a clean
+# Firefox 162 profile, and bisect the commit that first introduced the
+# severe rendering stall.
+#
+# Tracks (kept distinguishable in all reports):
+#   Track A — Historical reconstruction: each revision's own source + build
+#             pipeline + reachable tags + available data inputs.
+#   Track B — Frozen-data renderer: one frozen contributor-data snapshot
+#             from the pre-virtualization period, reused across all
+#             compatible historical renderers, isolating renderer-only
+#             changes from data-volume growth.
+#
+# The workflow is manually runnable on the fork (takomitkm/magpie) and
+# does not require write permission to upstream (yetone/magpie).
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Start date (inclusive), YYYY-MM-DD"
+        required: true
+        default: "2026-11-15"
+      end_date:
+        description: "End date (inclusive), YYYY-MM-DD"
+        required: true
+        default: "2026-12-16"
+      firefox_version:
+        description: "Firefox version (major)"
+        required: true
+        default: "162"
+      repeats:
+        description: "Independent cold-profile repetitions per revision"
+        required: true
+        default: "3"
+      commit_limit:
+        description: "Optional commit limit for diagnostic runs (0 = all)"
+        required: false
+        default: "0"
+      max_parallel:
+        description: "Max parallel build/measure jobs"
+        required: false
+        default: "4"
+
+run-name: "ff-contributors-bisect ${{ inputs.start_date }}..${{ inputs.end_date }} ff${{ inputs.firefox_version }}"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ff-contributors-bisect-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REPO: yetone/magpie
+  HARNESS: fork/ff-bisect/harness
+
+jobs:
+  # ---------------------------------------------------------------------
+  # 1. Historical commit discovery
+  # ---------------------------------------------------------------------
+  discover:
+    name: "1. Discover commits"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout fork (workflow + harness)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          path: fork
+
+      - name: Clone upstream with full history
+        run: |
+          git clone --filter=blob:none --no-checkout \
+            "https://github.com/${UPSTREAM_REPO}.git" upstream
+          cd upstream
+          git checkout origin/main
+
+      - name: Discover relevant commits + fingerprints
+        run: |
+          bash fork/ff-bisect/harness/discover_commits.sh \
+            upstream "${{ inputs.start_date }}" "${{ inputs.end_date }}" \
+            discovery-out
+
+      - name: Apply commit limit (diagnostic runs)
+        if: inputs.commit_limit != '0'
+        run: |
+          head -n "${{ inputs.commit_limit }}" discovery-out/rel_commits.txt > discovery-out/rel_commits.limited.txt
+          mv discovery-out/rel_commits.limited.txt discovery-out/rel_commits.txt
+          head -n "${{ inputs.commit_limit }}" discovery-out/page-revisions.txt > discovery-out/page-revisions.limited.txt
+          mv discovery-out/page-revisions.limited.txt discovery-out/page-revisions.txt
+
+      - name: Emit matrix
+        id: matrix
+        run: |
+          python -c "
+          import json
+          revs = [l.strip() for l in open('discovery-out/page-revisions.txt') if l.strip()]
+          print('matrix=' + json.dumps(revs))
+          " >> "$GITHUB_OUTPUT"
+
+      - name: Upload discovery index
+        uses: actions/upload-artifact@v4
+        with:
+          name: discovery
+          path: discovery-out/
+
+      - name: Summary
+        run: |
+          {
+            echo "### Commit discovery"
+            echo "- Window commits: $(wc -l < discovery-out/window_commits.txt)"
+            echo "- Page-relevant commits: $(wc -l < discovery-out/rel_commits.txt)"
+            echo "- Unique page revisions (by fingerprint): $(wc -l < discovery-out/page-revisions.txt)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build frozen snapshot (last full-wall revision before virtualization)
+        shell: bash
+        run: |
+          # The frozen data comes from the commit just before 8d91dd01b98a
+          # (the pre-virtualization full wall). Build it once here.
+          cd upstream
+          git checkout 4aa95364d7de49ac22d77f0ee40be149c19db13a
+          cd site
+          node credits-cli.mjs wall 2>&1 | tee frozen-build.log
+          mkdir -p frozen
+          cp public/contributors.json frozen/
+          cp public/contributors/replay.json frozen/
+          git rev-parse HEAD > frozen/source.txt
+
+      - name: Upload frozen snapshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: frozen-snapshot
+          path: upstream/site/frozen/
+
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+
+  # ---------------------------------------------------------------------
+  # 2 + 3 + 4. Track A: historical reconstruction + Firefox scan
+  # ---------------------------------------------------------------------
+  trackA:
+    name: "A: ${{ matrix.rev }}"
+    needs: discover
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJson(inputs.max_parallel) }}
+      matrix:
+        rev: ${{ fromJson(needs.discover.outputs.matrix) }}
+    steps:
+      - name: Checkout fork (workflow + harness)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          path: fork
+
+      - name: Clone upstream with full history (fetch-depth 0)
+        run: |
+          git clone --filter=blob:none --no-checkout \
+            "https://github.com/${UPSTREAM_REPO}.git" upstream
+          cd upstream
+          git checkout "${{ matrix.rev }}"
+
+      - name: Filter historical tags
+        run: |
+          bash fork/ff-bisect/harness/filter_tags.sh "${{ matrix.rev }}" provenance.json
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install measurement deps
+        run: |
+          python -m pip install --quiet psutil selenium==4.55.0
+
+      - name: Install Firefox
+        uses: browser-actions/setup-firefox@v1
+        with:
+          firefox-version: "${{ inputs.firefox_version }}"
+
+      - name: Install geckodriver
+        run: |
+          curl -sL -o geckodriver.zip \
+            "https://github.com/mozilla/geckodriver/releases/download/v0.36.0/geckodriver-v0.36.0-win64.zip"
+          unzip -o geckodriver.zip -d "${{ github.workspace }}"
+          echo "${{ github.workspace }}" >> "$GITHUB_PATH"
+
+      - name: Build historical page (credits-cli.mjs wall)
+        shell: bash
+        run: |
+          cd upstream/site
+          node credits-cli.mjs wall 2>&1 | tee build.log
+          test -f public/contributors.json || { echo "build failed: no contributors.json"; exit 1; }
+
+      - name: Start local serving harness
+        shell: bash
+        run: |
+          node fork/ff-bisect/harness/serve.mjs \
+            "$(pwd -W 2>/dev/null || pwd)/upstream/site/public" 8090 > serve.log 2>&1 &
+          echo $! > serve.pid
+          sleep 3
+
+      - name: Validate page structure
+        shell: bash
+        run: |
+          curl -s -o page.html "http://127.0.0.1:8090/docs/zh/contributors"
+          python fork/ff-bisect/harness/validate_page.py \
+            --html page.html --json page-structure.json --name "rev-${{ matrix.rev }}" \
+            --require-wall
+
+      - name: Find Firefox binary
+        id: ff
+        shell: bash
+        run: |
+          if [ -n "$FIREFOX_BIN" ]; then echo "path=$FIREFOX_BIN"; elif [ -f "/c/Program Files/Mozilla Firefox/firefox.exe" ]; then echo "path=/c/Program Files/Mozilla Firefox/firefox.exe"; else echo "path=$(which firefox || which firefox.exe || echo MISSING)"; fi >> "$GITHUB_OUTPUT"
+
+      - name: Measure in Firefox (Track A default route)
+        shell: bash
+        run: |
+          python fork/ff-bisect/harness/measure_firefox.py \
+            --firefox "${{ steps.ff.outputs.path }}" \
+            --geckodriver "${{ github.workspace }}/geckodriver.exe" \
+            --url "http://127.0.0.1:8090/docs/zh/contributors" \
+            --name "trackA-${{ matrix.rev }}-default" \
+            --repeats "${{ inputs.repeats }}" \
+            --out-dir out \
+            --profile-base out/profiles \
+            --raw-samples-jsonl out/cpu-samples-trackA.jsonl
+
+      - name: Measure in Firefox (Track A ?all=1)
+        shell: bash
+        run: |
+          python fork/ff-bisect/harness/measure_firefox.py \
+            --firefox "${{ steps.ff.outputs.path }}" \
+            --geckodriver "${{ github.workspace }}/geckodriver.exe" \
+            --url "http://127.0.0.1:8090/docs/zh/contributors?all=1" \
+            --name "trackA-${{ matrix.rev }}-all1" \
+            --repeats "${{ inputs.repeats }}" \
+            --out-dir out \
+            --profile-base out/profiles \
+            --raw-samples-jsonl out/cpu-samples-trackA-all1.jsonl
+
+      - name: Collect environment
+        shell: bash
+        run: |
+          {
+            echo "firefox_version=$(firefox --version 2>/dev/null || echo unknown)"
+            echo "os=$(uname -s)"
+            echo "cpu=$(python -c 'import platform; print(platform.processor())')"
+            echo "logical_procs=$(python -c 'import os; print(os.cpu_count())')"
+            echo "revision=${{ matrix.rev }}"
+          } > environment.txt
+
+      - name: Stop server
+        if: always()
+        shell: bash
+        run: |
+          if [ -f serve.pid ]; then kill "$(cat serve.pid)" 2>/dev/null || true; fi
+
+      - name: Upload Track A results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trackA-${{ matrix.rev }}
+          path: out/
+
+  # ---------------------------------------------------------------------
+  # 5. Track B: frozen-data renderer comparison
+  # ---------------------------------------------------------------------
+  trackB:
+    name: "B: ${{ matrix.rev }}"
+    needs: discover
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJson(inputs.max_parallel) }}
+      matrix:
+        rev: ${{ fromJson(needs.discover.outputs.matrix) }}
+    steps:
+      - name: Checkout fork (workflow + harness)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          path: fork
+
+      - name: Clone upstream with full history
+        run: |
+          git clone --filter=blob:none --no-checkout \
+            "https://github.com/${UPSTREAM_REPO}.git" upstream
+          cd upstream
+          git checkout "${{ matrix.rev }}"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install measurement deps
+        run: |
+          python -m pip install --quiet psutil selenium==4.55.0
+
+      - name: Install Firefox
+        uses: browser-actions/setup-firefox@v1
+        with:
+          firefox-version: "${{ inputs.firefox_version }}"
+
+      - name: Install geckodriver
+        run: |
+          curl -sL -o geckodriver.zip \
+            "https://github.com/mozilla/geckodriver/releases/download/v0.36.0/geckodriver-v0.36.0-win64.zip"
+          unzip -o geckodriver.zip -d "${{ github.workspace }}"
+          echo "${{ github.workspace }}" >> "$GITHUB_PATH"
+
+      - name: Download frozen snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: frozen-snapshot
+          path: /tmp/frozen
+
+      - name: Serve frozen snapshot with this revision's renderer
+        shell: bash
+        run: |
+          node fork/ff-bisect/harness/serve_frozen.mjs \
+            "$(pwd -W 2>/dev/null || pwd)/upstream/site" /tmp/frozen 8091 > serve.log 2>&1 &
+          echo $! > serve.pid
+          sleep 3
+
+      - name: Find Firefox binary
+        id: ff
+        shell: bash
+        run: |
+          if [ -n "$FIREFOX_BIN" ]; then echo "path=$FIREFOX_BIN"; elif [ -f "/c/Program Files/Mozilla Firefox/firefox.exe" ]; then echo "path=/c/Program Files/Mozilla Firefox/firefox.exe"; else echo "path=$(which firefox || which firefox.exe || echo MISSING)"; fi >> "$GITHUB_OUTPUT"
+
+      - name: Measure frozen renderer in Firefox
+        shell: bash
+        run: |
+          python fork/ff-bisect/harness/measure_firefox.py \
+            --firefox "${{ steps.ff.outputs.path }}" \
+            --geckodriver "${{ github.workspace }}/geckodriver.exe" \
+            --url "http://127.0.0.1:8091/docs/zh/contributors" \
+            --name "trackB-${{ matrix.rev }}" \
+            --repeats "${{ inputs.repeats }}" \
+            --out-dir out \
+            --profile-base out/profiles \
+            --raw-samples-jsonl out/cpu-samples-trackB.jsonl
+
+      - name: Stop server
+        if: always()
+        shell: bash
+        run: |
+          if [ -f serve.pid ]; then kill "$(cat serve.pid)" 2>/dev/null || true; fi
+
+      - name: Upload Track B results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trackB-${{ matrix.rev }}
+          path: out/
+
+  # ---------------------------------------------------------------------
+  # 6 + 7. Git bisect + final aggregation
+  # ---------------------------------------------------------------------
+  bisect:
+    name: "6+7. Bisect and aggregate"
+    needs: [trackA, trackB]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    if: always()
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download all results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: trackA-*
+          path: results/trackA
+          merge-multiple: true
+
+      - name: Download Track B results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: trackB-*
+          path: results/trackB
+          merge-multiple: true
+
+      - name: Aggregate metrics
+        shell: bash
+        run: |
+          python ff-bisect/harness/aggregate.py results out
+
+      - name: Run git bisect on aggregate metrics
+        shell: bash
+        run: |
+          python ff-bisect/harness/bisect_run.py results out/bisect 2>&1 | tee out/bisect-log.txt
+
+      - name: Build final summary
+        shell: bash
+        run: |
+          python ff-bisect/harness/summary.py out > out/summary.md
+          {
+            echo "### FF contributors bisect"
+            echo "- See summary.md for the full report."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload final results
+        uses: actions/upload-artifact@v4
+        with:
+          name: ff-contributors-bisect-final
+          path: out/
