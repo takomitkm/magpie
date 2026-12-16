@@ -53,7 +53,7 @@ def extract(s):
         "title": (re.search(r"<title>(.*?)</title>", s, re.S) or [None, ""])[1],
         "domNodesApprox": len(re.findall(r"<", s)),
         "wallRows": wall_rows,
-        "cwPart": s.count('class="cw-part"') + s.count("cw-part"),
+        "cwPart": s.count('class="cw-part"'),
         "details": s.count("<details"),
         "imgs": s.count("<img"),
         "hasCwFind": 'class="cw-find"' in s or "cw-find" in s,
