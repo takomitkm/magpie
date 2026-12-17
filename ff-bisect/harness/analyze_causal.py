@@ -72,7 +72,13 @@ def main():
             contrasts[name] = {
                 "a_median_stall": summary[a]["median_stall"],
                 "b_median_stall": summary[b]["median_stall"],
-                "delta_a_minus_b": round(summary[a]["median_stall"] - summary[b]["median_stall"], 1),
+                "delta_stall": round(summary[a]["median_stall"] - summary[b]["median_stall"], 1),
+                "a_median_firstRaf": summary[a]["median_firstRaf"],
+                "b_median_firstRaf": summary[b]["median_firstRaf"],
+                "delta_firstRaf": round(summary[a]["median_firstRaf"] - summary[b]["median_firstRaf"], 1),
+                "a_median_maxGap": summary[a]["median_maxGap"],
+                "b_median_maxGap": summary[b]["median_maxGap"],
+                "delta_maxGap": round(summary[a]["median_maxGap"] - summary[b]["median_maxGap"], 1),
             }
     contrast("replay_cost_full_wall_C1_minus_C2", "C1", "C2")
     contrast("replay_cost_no_wall_C3_minus_C4", "C3", "C4")
@@ -85,7 +91,19 @@ def main():
            "note": "Local single-machine cold runs; replay cost = normal - paused; "
                    "wall cost = wall-present - no-wall. Relative contrasts are "
                    "valid within this machine; absolute values are not transferable "
-                   "to the slower CI runners."}
+                   "to the slower CI runners. IMPORTANT: maxFrameStall is dominated "
+                   "by a fixed ~200ms inter-frame gap present in ALL conditions "
+                   "(even no-wall no-replay, 190 DOM) — so use delta_firstRaf for "
+                   "the wall cost; constant_gap_observation is recorded separately."}
+    if all("median_maxGap" in s and s["median_maxGap"] is not None for s in summary.values()):
+        gaps = [s["median_maxGap"] for s in summary.values()]
+        out["fixed_gap_observation"] = {
+            "median_maxGap_range": [min(gaps), max(gaps)],
+            "dom_range": [min((s["median_dom"] or 0) for s in summary.values()),
+                          max((s["median_dom"] or 0) for s in summary.values())],
+            "note": "~200-220ms maxGap in every condition incl. minimal page; "
+                    "source UNKNOWN (candidate: browser/page init task not isolated)."
+        }
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2, ensure_ascii=False)
     print(f"wrote {out_json}: {len(summary)} conditions")
@@ -94,7 +112,8 @@ def main():
               f"range={s['stall_range']} dom={s['median_dom']} "
               f"rows={s['median_rows']} replay={s['median_replay']}")
     for name, c in contrasts.items():
-        print(f"  {name}: {c['delta_a_minus_b']}ms")
+        print(f"  {name}: dStall={c['delta_stall']}ms "
+              f"dFirstRaf={c['delta_firstRaf']}ms dMaxGap={c['delta_maxGap']}ms")
     return 0
 
 

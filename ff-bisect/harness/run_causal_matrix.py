@@ -29,7 +29,7 @@ CONDS = [
     ("C3-no-wall-replay", "?ffNoWall=1"),
     ("C4-no-wall-no-replay", "?ffNoWall=1&ffPauseReplay=1"),
     ("C5-lean-replay", ""),
-    ("C6-lean-no-replay", "&ffPauseReplay=1"),
+    ("C6-lean-no-replay", "?ffPauseReplay=1"),
     ("C7-all1-replay", "?all=1"),
     ("C8-all1-no-replay", "?all=1&ffPauseReplay=1"),
 ]
