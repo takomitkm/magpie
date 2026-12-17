@@ -42,6 +42,14 @@ conclusion in the final report.
 - **No C1–C8 replay/wall controls** (task 9.2) and **no real production-page
   measurement** (task 9.1) in the diagnostic run 49960540172. These remain
   planned/undone and must be reported as such unless a later run adds them.
+  (The test-only flags are implemented + unit-tested; the browser contrasts
+  are not run. BiDi attempt on the production page failed — see above.)
+- **Local serving harness vs upstream Worker output not byte-compared.** The
+  task asks to compare `serve.mjs` output against the real Cloudflare Worker
+  `withWall()` output; the harness mirrors the routing/injection logic and was
+  validated by structure checks + tests, but no byte-level differential
+  against the deployed Worker exists. UNKNOWN whether any header/body detail
+  differs.
 
 ## Data provenance
 - **Plugins dist branch commit and npm registry metadata** not pinned in the
