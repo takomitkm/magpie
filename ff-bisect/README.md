@@ -1,9 +1,31 @@
-# Firefox contributors-page history bisect (experiment)
+# Firefox contributors-page research (end-to-end, `ff-research/end-to-end`)
 
 Reconstructs the historical Chinese contributors page
 (`/docs/zh/contributors`) across upstream `yetone/magpie` revisions,
-measures it in a clean Firefox 162 profile, and bisects the commit that
-first introduced the severe rendering stall reported upstream.
+audits the production page-generation chain, measures each revision in a
+clean Firefox 162 profile via a document-start rAF probe, and determines
+whether a single first-bad commit exists. **No first-bad is assumed.**
+
+**Lineage.** This branch is based on `ff-fix/measure-methodology`
+(`967102a`, validated in run 49944020099), which fixed the run-49888891828
+measurement defects (observer injected after load; watchdog after `get()`;
+`maxRafGap` setTimeout race). Run 49888891828's freeze verdicts are invalid;
+its build-history findings remain usable. The corrected measurement path is
+documented in `docs/methodology.md`。
+
+## Documentation (start here)
+
+- `docs/page-generation-architecture.md` — complete build/injection chain
+  (two checkouts: fork host @`967102a` vs full page @`8d91dd01`).
+- `docs/historical-analysis.md` — 6 key commits audited by actual diff
+  (`5c5d09b289` is alias-only; `4aa95364` is Go-only).
+- `docs/metrics.md` — precise metric definitions; firstRafDelay vs
+  maxInterFrameGap; terminology; bisect preconditions.
+- `docs/methodology.md` — document-start probe, watchdog, deviations,
+  remaining gaps (C1–C8 controls, production page, profiler).
+- `docs/data-provenance.md` / `docs/limitations.md` — snapshot scheme and
+  explicit UNKNOWN register.
+- `docs/causal-controls-design.md` — planned C1–C8 wall/replay contrasts.
 
 ## Tracks
 
@@ -39,6 +61,23 @@ execution, replay init, image handling) from data-volume growth.
 - `discover_commits.sh` — enumerates relevant commits + page fingerprints.
 - `aggregate.py` / `bisect_run.py` / `summary.py` — result aggregation,
   bisect predicate, and the final report.
+- `probe.mjs` — document-start rAF probe injected by the servers (installed
+  before author scripts); `timeToFirstRaf` and inter-frame deltas are separate.
+- `raf_metrics.py` — shared metric computation (single callback ⇒
+  `maxInterFrameGap=null`, never the absolute timestamp).
+- `analyze_diagnostic.py` — per-condition statistics for D1–D4 (cold/warm
+  kept separate).
+- `tests/` — 16 unit tests (rAF metrics, page validation, probe injection
+  and behavior). Run: `python -m unittest discover -s ff-bisect/tests`.
+
+## Running
+
+Trigger `.github/workflows/ff-contributors-history-bisect.yml` manually
+(`workflow_dispatch`) on this branch. It runs entirely on the fork and
+needs no upstream write access. Inputs include `revisions_override` (exact
+revisions), `repeats`, `commit_limit`, `max_parallel`, `gh_token_secret`,
+`plugins_rev`. The document-start probe window/watchdog are fixed in the
+workflow env (`FF_PROBE_WINDOW_MS=14000`, `FF_PROBE_QUIET_MS=3000`).
 
 ## Token-free complete build
 
@@ -51,10 +90,5 @@ the four identity caches with a fine-grained PAT (via the
 `contributors.json` before running `wall` — the build then reuses every
 cache entry and never needs the token. Verified: the token-free build of
 the frozen-data revision produces 3577 people (full wall), matching the
-local token build.
-
-## Running
-
-Trigger `.github/workflows/ff-contributors-history-bisect.yml` manually
-(`workflow_dispatch`) on this branch. It runs entirely on the fork and
-needs no upstream write access. Use `commit_limit` for a diagnostic run.
+local token build. This number is an outcome of a specific snapshot, not a
+hard-coded constant (see `docs/data-provenance.md`).
