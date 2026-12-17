@@ -46,13 +46,18 @@ def extract_wall_div(s):
 def extract(s):
     """Extract page structure facts from the served HTML."""
     wall = extract_wall_div(s)
-    wall_rows = len(re.findall(r'<tr id=', wall)) if wall else -1
+    # Early static-wall revisions emit plain <tr> without an id; counting only
+    # '<tr id=' reported 0 rows for a valid full wall. Count all <tr> inside
+    # #wall, and keep the id-bearing count as a separate diagnostic field.
+    wall_rows_all = len(re.findall(r"<tr\b", wall)) if wall else -1
+    wall_rows_id = len(re.findall(r"<tr id=", wall)) if wall else -1
     virtualized = '.cw-list' in s or 'cw-list' in s
     return {
         "bytes": len(s.encode("utf-8")),
         "title": (re.search(r"<title>(.*?)</title>", s, re.S) or [None, ""])[1],
         "domNodesApprox": len(re.findall(r"<", s)),
-        "wallRows": wall_rows,
+        "wallRows": wall_rows_all,
+        "wallRowsWithId": wall_rows_id,
         "cwPart": s.count('class="cw-part"'),
         "details": s.count("<details"),
         "imgs": s.count("<img"),
