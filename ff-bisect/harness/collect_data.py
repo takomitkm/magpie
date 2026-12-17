@@ -378,6 +378,13 @@ def main():
     log(f"unlinked authors: magpie={len(munl)} plugins={len(punl)} total={len(all_unlinked)}")
 
     token = os.environ.get(args.gh_token_env, "")
+    # Expected query keys — recorded BEFORE resolution so the coverage report
+    # can distinguish "queried, not found (explicit null)" from "never asked".
+    # (Task spec 4.2: every expected key must appear with an explicit
+    # null/unavailable state; missing keys must not be silently dropped.)
+    expected_issue_refs = sorted(all_refs)
+    expected_commit_emails = sorted(all_unlinked)
+    expected_profile_logins: set[str] = set()
     if not token:
         log("no token; emitting empty caches (build will fall back to partial)")
         issue_authors, commit_authors, x_accounts, discord_accounts = {}, {}, {}, {}
@@ -407,6 +414,7 @@ def main():
                     if l:
                         logins.add(l)
         log(f"profile logins to resolve: {len(logins)}")
+        expected_profile_logins = set(logins)
         x_accounts, discord_accounts = gql_profiles(g, logins)
         log(f"profiles: x={len(x_accounts)} discord={len(discord_accounts)} after {g.requests} reqs")
         requests = g.requests
@@ -451,6 +459,30 @@ def main():
         "rate_limit_last": rl_last,
         "elapsed_s": round(time.time() - t0, 1),
         "token_used": bool(token),
+        # Coverage (task 4.2): every expected query key with an explicit
+        # resolved/unavailable state. A key absent from `resolved` but present
+        # in `expected` is recorded with value null, never silently dropped.
+        "coverage": {
+            "issue_authors": {
+                "expected": expected_issue_refs,
+                "resolved_keys": sorted(k for k, v in issue_authors.items() if v),
+                "unavailable_keys": sorted(k for k in expected_issue_refs if not issue_authors.get(k)),
+            },
+            "commit_authors": {
+                "expected_emails": expected_commit_emails,
+                "resolved_emails": sorted(
+                    email for per_sha in commit_authors.values()
+                    for email, login in per_sha.items() if login
+                ),
+            },
+            "profile_logins": {
+                "expected": sorted(expected_profile_logins),
+                "x_resolved": sorted(x_accounts.keys()),
+                "x_unavailable": sorted(l for l in expected_profile_logins if l not in x_accounts),
+                "discord_resolved": sorted(discord_accounts.keys()),
+                "discord_unavailable": sorted(l for l in expected_profile_logins if l not in discord_accounts),
+            },
+        },
     }
     with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, ensure_ascii=False)
