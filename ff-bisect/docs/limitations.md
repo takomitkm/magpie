@@ -5,12 +5,27 @@ evidence does NOT yet support a claim; it must not be silently upgraded to a
 conclusion in the final report.
 
 ## Measurement methodology
-- **BiDi `script.addPreloadScript` not used.** The task prefers WebDriver
-  BiDi preload. This harness injects the probe via the serving harness
-  (`serve.mjs`/`serve_frozen.mjs`) right after `<head>`, which was validated
-  to run at document-start before author scripts (`test_probe_inject.mjs`,
-  validation run 49944020099). This is a documented alternative, not BiDi.
-  It DOES cover locally served pages only.
+- **BiDi `script.addPreloadScript` not used for the measured pages.** The task
+  prefers WebDriver BiDi preload. This harness injects the probe via the
+  serving harness (`serve.mjs`/`serve_frozen.mjs`) right after `<head>`, which
+  was validated to run at document-start before author scripts
+  (`test_probe_inject.mjs`, validation run 49944020099). This is a documented
+  alternative, not BiDi. It DOES cover locally served pages only.
+- **BiDi preload on the real production page: ATTEMPTED, DID NOT WORK.**
+  Tested locally (2026-12-17) with selenium 4.55 + Firefox 162.0.1 +
+  geckodriver 0.37.1: selenium's own `bidi_connection()` is CDP-only and
+  explicitly rejects Firefox; a raw websocket BiDi connection to
+  `webSocketUrl` (with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`, Origin suppressed)
+  let `script.addPreloadScript` REGISTER successfully but the sentinel NEVER
+  executed on subsequent navigations (controlled page: author script ran,
+  preload did not; global and explicit-context registration both failed).
+  `harness/measure_production_bidi.py` is kept as a documented attempt with a
+  hard validity gate (`instrumentationValid=false` ⇒ discard). **The real
+  production page (usemagpie.ai) was therefore NOT measured with a proven
+  document-start probe.** A WebExtension `document_start` content script is
+  the remaining alternative but was not completed (Firefox's unsigned-
+  extension restrictions make temporary loading non-trivial). This is a
+  LIMITATION, not a substitute result.
 - **Per-run `preloadInstalled`/`preloadExecuted`/`observerVersion`/
   `instrumentationValid` fields** are not yet emitted by every run. The
   probe tests prove the mechanism; the per-run attestation fields remain a
