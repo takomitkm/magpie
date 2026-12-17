@@ -77,9 +77,13 @@ def main():
                 "--probe-window-ms", str(args.probe_window_ms),
             ]
             print(f"RUN {label}: {base}{query}", flush=True)
-            r = subprocess.run(cmd, capture_output=True, text=True)
+            log_fp = os.path.join(outdir, "measure.log")
+            with open(log_fp, "w", encoding="utf-8") as logf:
+                r = subprocess.run(
+                    cmd, stdout=logf, stderr=subprocess.STDOUT,
+                    timeout=args.watchdog_s * args.reps + 90)
             if r.returncode != 0:
-                print(f"  FAILED: {r.stderr[-200:]}", flush=True)
+                print(f"  FAILED rc={r.returncode} (see {log_fp})", flush=True)
                 continue
             d = json.load(open(os.path.join(outdir, label + ".json"), encoding="utf-8"))
             cold = [x for x in d["results"] if x.get("mode") == "cold"]
