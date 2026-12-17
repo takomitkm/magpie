@@ -474,6 +474,11 @@ def measure_firefox(runner, url, label, fresh_profile, out_dir):
         if timed_out:
             nav_result.setdefault("errors", []).append(
                 "probe did not settle within watchdog (hung); driver force-killed")
+            # A frozen page leaves the driver in a state where quit() hangs.
+            # Force-kill the Firefox tree + geckodriver so the runner
+            # proceeds to the next repetition (the P0 requirement: a
+            # timed-out nav must NOT block the runner).
+            force_kill_driver(runner)
         # Record wall-clock load window for CPU analysis. The window STARTS
         # at navigation (not browser launch), so browser startup CPU is not
         # attributed to the page. nav_start is monotonic; the sampler's
