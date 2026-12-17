@@ -39,11 +39,14 @@ conclusion in the final report.
 - **CPU thread roles unknown.** psutil gives process/per-thread CPU but no
   Gecko main-thread identity. Root-cause attribution to DOM/Style/Layout/
   Paint requires a profiler sample; not collected in the standard matrix.
-- **No C1–C8 replay/wall controls** (task 9.2) and **no real production-page
-  measurement** (task 9.1) in the diagnostic run 49960540172. These remain
-  planned/undone and must be reported as such unless a later run adds them.
-  (The test-only flags are implemented + unit-tested; the browser contrasts
-  are not run. BiDi attempt on the production page failed — see above.)
+- **C1–C8 replay/wall controls: run LOCALLY only** (8 conditions × 5 cold
+  profiles on one desktop machine; not in CI). Results in
+  `docs/causal-controls-design.md`. Caveats: batch order not randomized;
+  between-batch variance on the same URL was larger than the wall effect; a
+  fixed ~200–220 ms gap of UNKNOWN source dominated `maxFrameStall` in every
+  condition (so attribution used `firstRaf`). **No real production-page
+  measurement** (task 9.1): BiDi preload failed — see above. These are
+  reported as limitations, not as produced results.
 - **Local serving harness vs upstream Worker output not byte-compared.** The
   task asks to compare `serve.mjs` output against the real Cloudflare Worker
   `withWall()` output; the harness mirrors the routing/injection logic and was

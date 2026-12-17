@@ -1,7 +1,54 @@
 # Causal-control experiment design (C1–C8)
 
-Status: **FLAGS IMPLEMENTED + UNIT-TESTED (9 checks); C1–C8 BROWSER RUN NOT YET DONE.** These are test-only interventions on the serving harness, not features of the production page. They must be reported separately from production behavior.
-separately from production behavior.
+Status: **C1–C8 RUN LOCALLY (8 conditions × 5 cold profiles, run 2026-12-17).**
+Flags are implemented + unit-tested (9 checks) and the local browser matrix
+was measured on the served 8d91dd01 page. See "Local results" below. These are
+test-only interventions on the serving harness, not features of the production
+page; report them separately from production behavior. They were NOT part of
+the CI runs (because a wall/replay control requires the flags, which only the
+local harness run exercised).
+
+## Local results (2026-12-17, single desktop machine, cold profiles only, n=5 each)
+
+Served page: 8d91dd01 (full-wall fragment + replay scripts), 1280×800 viewport,
+Firefox 162.0.1, geckodriver 0.37.1, `measure_firefox.py` with the
+document-start probe. Data: `ff-causal-analysis.json` (via `analyze_causal.py`).
+
+| Cell | Wall | Replay | DOM | firstRaf median (ms) | maxGap median (ms) | maxFrameStall median (ms) |
+|---|---|---|---|---|---|---|
+| C1 | full (`?all=1`) | on | 72,618 | 175.9 | 204.7 | 204.7 |
+| C2 | full | off | 72,582 | 175.3 | 205.0 | 205.0 |
+| C3 | none (`ffNoWall=1`) | on | 226 | 42.4 | 208.3 | 208.3 |
+| C4 | none | off | 190 | 39.3 | 220.8 | 220.8 |
+| C5 | lean (default) | on | 296 | 36.1 | 220.9 | 220.9 |
+| C6 | lean | off | 310 | 34.0 | 204.2 | 204.2 |
+| C7 | full (`?all=1`, batch 2) | on | 72,618 | 98.8 | 199.9 | 199.9 |
+| C8 | full (batch 2) | off | 72,582 | 90.0 | 200.0 | 200.0 |
+
+**Findings**
+
+1. **Replay has no measurable effect on the first-frame stall.** Within every
+   pair: C1−C2 = +0.6 ms firstRaf, C7−C8 = +8.8 ms, C5−C6 = +2.1 ms,
+   C3−C4 = +3.1 ms — all within run-to-run noise. (The replay animation
+   affects post-load frames, not the time to first rAF.)
+2. **The full static wall raises firstRaf** in the same batch: C7/C8 (full
+   wall) 90–99 ms vs C4/C5/C6 (no/full-lean wall) 34–39 ms ≈ +50–60 ms.
+3. **`maxFrameStall` is dominated by a fixed ~200–220 ms inter-frame gap that
+   is present in EVERY condition**, including the 190-DOM no-wall no-replay
+   page (C4 gaps `[4.2, 220.8, 4.2, ...]`). Source UNKNOWN (candidate: a
+   fixed browser/page-init task, not isolated). Therefore, for causal
+   attribution use `firstRaf`, not `maxFrameStall`.
+4. **Between-batch variance is large:** C1/C2 and C7/C8 are the SAME URL yet
+   firstRaf medians differ ~176 vs ~90–99 ms between batches. So effects
+   smaller than this batch spread must not be over-claimed.
+5. **Local hardware does not reproduce the CI-scale stall.** Local firstRaf is
+   ～40–176 ms, whereas the CI runner full-wall stall median was ~1 s — the
+   absolute cost is hardware-dependent; only relative contrasts within one
+   batch on one machine are meaningful.
+
+**Known gaps**: the fixed-gap source is not identified; the batch order was
+not randomized in this run (a limitation vs the design below); C1/C2 used a
+14 s probe window, C3–C8 a 9 s window (firstRaf unaffected).
 
 ## Goal
 Separate the cost of (a) the full static wall DOM, (b) the replay animation,

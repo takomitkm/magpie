@@ -116,11 +116,27 @@ artifact (`revision-metrics.jsonl`, `bisect-result.json`,
 - **`.cw-part` / content-visibility (B): PARTIAL.** It adds grouping and
   `content-visibility:auto`; D2 has less DOM than D1 but similar stall
   medians. Does not eliminate the freeze.
-- **Replay (C): NOT ISOLATED YET.** The replay autoplay conditions were
+- **Replay (C): NO MEASURABLE EFFECT on the first-frame stall (local C1–C8
+  controls, 5 cold profiles each).** The replay autoplay conditions were
   verified from source (IntersectionObserver ≥35% visible + quiet + not
-  reduced-motion + no user interaction). C1–C8 test-only flags are
-  implemented + unit-tested (`ffNoWall`, `ffPauseReplay`), but the browser
-  contrasts have not been measured. No replay cost claim yet.
+  reduced-motion + no user interaction). Test-only flags (`ffNoWall`,
+  `ffPauseReplay`) were run locally on the served 8d91dd01 page: within each
+  pair, first-frame delay changed by +0.6 ms (C1−C2 full wall), +8.8 ms
+  (C7−C8), +2.1 ms (C5−C6 lean), +3.1 ms (C3−C4 no-wall) — all within noise.
+  Replay does not drive the first-frame stall (it affects post-load frames).
+  See `docs/causal-controls-design.md` "Local results".
+- **Wall cost (local controls):** in the same batch, the full static wall
+  raised firstRaf from ~34–42 ms (no-wall/lean) to ~90–99 ms — about
+  +50–60 ms. **Caveat:** between-batch variance on the same URL was larger
+  than this (`C1/C2` firstRaf ~176 ms vs `C7/C8` ~90–99 ms), and local
+  hardware does not reproduce the CI-scale stall (local firstRaf 40–176 ms vs
+  CI full-wall stall median ~1 s). Only relative contrasts within a batch on
+  one machine are meaningful.
+- **Fixed ~200–220 ms gap (unattributed):** in the local C1–C8 matrix
+  `maxFrameStall` was always dominated by a ~200–220 ms inter-frame gap
+  present in EVERY condition, including the 190-DOM no-wall/no-replay page.
+  Source UNKNOWN; this is why local causal attribution uses `firstRaf`, not
+  `maxFrameStall`.
 - **Images/fonts (D): NOT PROVEN.** Resource timing collected; no attribution
   to images/fonts established.
 - **Virtualization (E): PARTIAL FIX, STRUCTURALLY VERIFIED.** Default route
@@ -172,12 +188,15 @@ route, not a historically "faster" version of the same page. The full run's
 Do NOT propose rewriting the whole page; the lean default already exists.
 
 ## H. Limitations
-See `docs/limitations.md`: no profiler/ETW thread attribution; no C1–C8
-browser run; real production page NOT measured (BiDi preload registers but
-does not execute in the current toolchain — documented attempt with validity
-gate); Node/npm versions unpinned; C1–C8 browser contrasts partially run locally
-(C1/C2 wall-vs-replay showed no replay effect on first-frame stall; C3–C8 in
-progress at report time).
+See `docs/limitations.md`: no profiler/ETW thread attribution; the real
+production page was NOT measured (BiDi preload registers but does not execute
+in the current toolchain — documented attempt with validity gate); Node/npm
+versions unpinned. **C1–C8 local browser controls were run** (8 conditions ×
+5 cold profiles; replay had no measurable effect on first-frame stall, full
+wall raised firstRaf ~50–60 ms within a batch, and a fixed ~200–220 ms gap of
+unknown source dominated maxFrameStall in all conditions); the controls were
+NOT in CI and the batch order was not randomized. Between-batch variance on
+the same URL (firstRaf ~176 vs ~90–99 ms) exceeded the wall effect.
 
 All raw data paths, job IDs, and SHA-256 references will be listed in the
 artifacts-branch archive (`2104915/magpie-contributors/ff-bisect-end-to-end/`).
