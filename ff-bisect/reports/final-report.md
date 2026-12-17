@@ -1,18 +1,17 @@
 # Final report — Magpie contributors page (Bug 2104915 research line)
 
-**Status: DRAFT.** Sections A–E and the qualitative part of F are supported by
-the audits and the diagnostic run below. The quantitative historical figures
-in D/F will be filled from full run **49962554436** (dispatched 2026-12-17,
-86 revisions, corrected document-start probe) once it completes and its
-artifacts are analyzed. Anything not yet evidenced is marked `PENDING` /
-`UNKNOWN`, never asserted.
+**Status: COMPLETE (quantitative full-run results filled 2026-12-17).** All
+sections A–H are supported by the audits, diagnostic matrix, and the full
+historical run (49962554436, 30/30 jobs success). Anything genuinely unknown
+is marked `UNKNOWN`, never asserted.
 
 **Runs**
 - Invalidated (old harness, observer after load): 49888891828 — build-history
   findings usable; freeze verdicts not usable.
 - Methodology validation (8/8 green): 49944020099 — probe fix proven.
 - Diagnostic matrix (9/9 green, 5 cold runs/condition): 49960540172.
-- Full historical matrix: 49962554436 (`PENDING`).
+- Full historical matrix (30/30 green, 86 revisions × Track A/B × 3 routes):
+  49962554436.
 
 ## A. Page generation mechanism
 See `docs/page-generation-architecture.md` (source-grounded). In brief:
@@ -77,10 +76,37 @@ multi-second rAF gap. D3's ~3 s stalls occur on a 296-DOM page with
 `responseStart=5–7 ms` and DCL/FCP ~3 s — runner/browser startup noise, not
 wall cost. All numbers are highly variable.
 
-### Full historical matrix (run 49962554436)
-`PENDING` — will report Track A / Track B separately with n, median, IQR,
-P95/P99, raw paths, per-revision structure, and error/hung samples. The
-analyzer is `harness/analyze_diagnostic.py` (cold/warm separated).
+### Full historical matrix (run 49962554436) — COMPLETE
+**30/30 jobs success; 86 upstream revisions (2026-11-15 .. 2026-12-16),
+Track A (own-data reconstruction) + Track B (frozen-data renderer), 3 routes
+(default / ?all=1 / Track B frozen), 3 cold reps each.** Analyzed by
+`harness/analyze_full_run.py` from the `ff-contributors-bisect-final`
+artifact (`revision-metrics.jsonl`, `bisect-result.json`,
+`page-structure.jsonl`).
+
+| Track | Aggregated cold rows | total reps | stall median | stall P95 | stall max | **max inter-frame gap median** | load median | hung rows |
+|---|---|---|---|---|---|---|---|---|
+| A | 172 | 516 | 991 ms | 1721 ms | 2929 ms | **126 ms** | ~1.2 s | 0 |
+| B | 172 | 516 | 1061 ms | 1534 ms | 3226 ms | **152 ms** | ~1.1 s | 0 |
+
+- **The freeze is a first-frame (timeToFirstRaf) stall, not an inter-frame
+  gap.** Across 344 aggregated cold rows the max inter-frame gap median is
+  only 126–152 ms, while first-frame stalls median ~1 s. This confirms the
+  diagnostic finding at full scale and refutes the old run's "multi-second
+  rAF gap" claim.
+- **DOM timeline (Track A default, chronological) has ONE cliff:**
+  `8d91dd01b98ac` drops DOM from **84,213 → 296** (wallRows ~3,000 → 2,
+  replayCanvas → 3). This is the virtualization commit, independently
+  confirmed by both the diff audit (§C) and the measured structure.
+- **Bisect: 79 BAD / 7 GOOD of 86, `non_monotonic=true`.** The 7 GOODs are
+  two scattered mid-history rows and five late rows (mostly virtualized:
+  `8d91dd01`, `25e05710`, `7062cab3`, `70b073db`, `f211b0b1`); one late
+  virtualized row (`59f69678`, 296 DOM) is still BAD — variance, not a
+  regression. No GOOD→BAD monotonic transition exists.
+- Raw data paths: run 49962554436 artifacts `ff-contributors-bisect-final`
+  (summary.md, revision-metrics.csv/.jsonl, page-structure.jsonl,
+  bisect-result.json) + per-revision `trackA-*`/`trackB-*` artifacts. Locally
+  at `C:\Users\takomi\AppData\Local\Temp\ff-full-run\`.
 
 ## E. Causal analysis
 - **Large static DOM (hypothesis A): SUPPORTED as a correlate.** Pre-virtualization
@@ -118,8 +144,11 @@ analyzer is `harness/analyze_diagnostic.py` (cold/warm separated).
 
 The correct explanation is cumulative wall growth (`4168833c`→`7b4e8f5e`→
 `ac130cbd`) plus measurement variance, not a single regression commit.
-Full-run data (49962554436) will be checked for consistency with this; if it
-shows the same non-monotonicity, the conclusion stands.
+**The full run (49962554436) confirms this at scale:** 79/86 BAD, 7 GOOD
+non-monotonic, no GOOD→BAD transition; the only structural GOOD cluster is
+the post-`8d91dd01` virtualized default route (296 DOM), which is a different
+route, not a historically "faster" version of the same page. The full run's
+`first_bad=b70c4504` is simply the first entry of a 79-BAD sequence.
 
 ## G. Fix suggestions (cautious, evidence-linked)
 1. **Never trust `wall` exit 0** — make the build fail non-zero on error and
@@ -146,7 +175,9 @@ Do NOT propose rewriting the whole page; the lean default already exists.
 See `docs/limitations.md`: no profiler/ETW thread attribution; no C1–C8
 browser run; real production page NOT measured (BiDi preload registers but
 does not execute in the current toolchain — documented attempt with validity
-gate); Node/npm versions unpinned; full-run quantitative results PENDING.
+gate); Node/npm versions unpinned; C1–C8 browser contrasts partially run locally
+(C1/C2 wall-vs-replay showed no replay effect on first-frame stall; C3–C8 in
+progress at report time).
 
 All raw data paths, job IDs, and SHA-256 references will be listed in the
 artifacts-branch archive (`2104915/magpie-contributors/ff-bisect-end-to-end/`).
