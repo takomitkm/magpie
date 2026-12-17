@@ -47,6 +47,14 @@ on:
         description: "Name of a repo secret holding a temporary Fine-grained PAT (blank = use the auto GITHUB_TOKEN). The token is used ONLY by the collect job; build jobs never get it."
         required: false
         default: ""
+      plugins_rev:
+        description: "Pin magpie-community/plugins to this commit for the frozen snapshot (reproducible identity caches). Blank = main head at collect time."
+        required: false
+        default: "62149879d51f284f5a4d8228bd26bdf12beb89ac"
+      revisions_override:
+        description: "Comma-separated explicit page revisions to measure (bypasses date-window discovery). Blank = use the date window."
+        required: false
+        default: ""
 
 run-name: "ff-contributors-bisect ${{ inputs.start_date }}..${{ inputs.end_date }} ff${{ inputs.firefox_version }}"
 
@@ -60,6 +68,13 @@ concurrency:
 env:
   UPSTREAM_REPO: yetone/magpie
   HARNESS: fork/ff-bisect/harness
+  # Document-start probe window: the serve harness injects probe.mjs with
+  # these, and the measure harness polls window.__ffProbe.done. The window
+  # must exceed the page's worst freeze (observed up to ~12 s) so the probe
+  # stays alive to record it. QUIET is the settle-quiet time after the last
+  # long frame gap.
+  FF_PROBE_WINDOW_MS: "14000"
+  FF_PROBE_QUIET_MS: "3000"
 
 jobs:
   # ---------------------------------------------------------------------
@@ -92,7 +107,8 @@ jobs:
           GITHUB_CREDENTIALS: ${{ secrets[inputs.gh_token_secret] || secrets.GITHUB_TOKEN }}
         run: |
           python fork/ff-bisect/harness/collect_data.py \
-            --magpie upstream --out identity-cache
+            --magpie upstream --out identity-cache \
+            --plugins-rev "${{ inputs.plugins_rev }}"
 
       - name: Verify no token leaked into the artifact
         run: |
@@ -140,13 +156,27 @@ jobs:
           git checkout origin/main
 
       - name: Discover relevant commits + fingerprints
+        if: inputs.revisions_override == ''
         run: |
           bash fork/ff-bisect/harness/discover_commits.sh \
             upstream "${{ inputs.start_date }}" "${{ inputs.end_date }}" \
             discovery-out
 
+      - name: Write explicit revision list (override)
+        if: inputs.revisions_override != ''
+        run: |
+          mkdir -p discovery-out
+          echo "${{ inputs.revisions_override }}" | tr ',' '\n' | grep -v '^$' > discovery-out/page-revisions.txt
+          # Auxiliary files the downstream jobs read; empty for an override
+          # run (no date-window discovery was performed).
+          : > discovery-out/window_commits.txt
+          : > discovery-out/rel_commits.txt
+          : > discovery-out/commit-index.csv
+          echo "override page-revisions: $(wc -l < discovery-out/page-revisions.txt)"
+          cat discovery-out/page-revisions.txt
+
       - name: Apply commit limit (diagnostic runs)
-        if: inputs.commit_limit != '0'
+        if: inputs.commit_limit != '0' && inputs.revisions_override == ''
         run: |
           head -n "${{ inputs.commit_limit }}" discovery-out/rel_commits.txt > discovery-out/rel_commits.limited.txt
           mv discovery-out/rel_commits.limited.txt discovery-out/rel_commits.txt
@@ -227,6 +257,8 @@ jobs:
       max-parallel: ${{ fromJson(inputs.max_parallel) }}
       matrix:
         rev: ${{ fromJson(needs.discover.outputs.matrix) }}
+    outputs:
+      page_state: ${{ steps.build.outputs.page_state }}
     steps:
       - name: Checkout fork (workflow + harness)
         uses: actions/checkout@v4
@@ -286,16 +318,20 @@ jobs:
           path: identity-cache/
 
       - name: Build historical page (credits-cli.mjs wall)
+        id: build
         shell: bash
         run: |
           cd upstream/site
           # A revision before the contributors wall has no `wall` command
           # (credits-cli.mjs is `thanks` only). That is a valid historical
-          # state: mark it page_absent, don't fail the job.
+          # state: mark it page_absent, don't fail the job. The state is
+          # propagated via an EXPLICIT job-step output so the measure steps
+          # skip Firefox for absent revisions (they have nothing to render).
           if ! grep -q "wall" credits-cli.mjs; then
             echo "PAGE_ABSENT: no wall command in credits-cli.mjs"
             mkdir -p out
             echo '{"absent": true, "reason": "no wall command in credits-cli.mjs", "revision": "${{ matrix.rev }}"}' > out/page-absent.json
+            echo "page_state=absent" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # Seed the identity caches so the build runs token-free and
@@ -306,12 +342,12 @@ jobs:
             --head "$(git rev-parse HEAD)"
           node credits-cli.mjs wall 2>&1 | tee build.log
           test -f public/contributors.json || { echo "build failed: no contributors.json"; exit 1; }
+          echo "page_state=present" >> "$GITHUB_OUTPUT"
 
       - name: Start local serving harness
+        if: steps.build.outputs.page_state != 'absent'
         shell: bash
         run: |
-          # Skip serving for a page_absent revision (no wall command).
-          if [ -f out/page-absent.json ]; then echo "page absent; skipping serve"; exit 0; fi
           node fork/ff-bisect/harness/serve.mjs \
             "$(pwd -W 2>/dev/null || pwd)/upstream/site/public" 8090 > serve.log 2>&1 &
           echo $! > serve.pid
@@ -328,9 +364,9 @@ jobs:
           fi
 
       - name: Validate page structure
+        if: steps.build.outputs.page_state != 'absent'
         shell: bash
         run: |
-          if [ -f out/page-absent.json ]; then echo "page absent; skipping validate"; exit 0; fi
           curl -s -o page.html "http://127.0.0.1:8090/docs/zh/contributors"
           python fork/ff-bisect/harness/validate_page.py \
             --html page.html --json page-structure.json --name "rev-${{ matrix.rev }}" \
@@ -355,7 +391,7 @@ jobs:
           fi >> "$GITHUB_OUTPUT"
 
       - name: Measure in Firefox (Track A default route)
-        if: ${{ !hashFiles('out/page-absent.json') }}
+        if: steps.build.outputs.page_state != 'absent'
         shell: bash
         run: |
           python fork/ff-bisect/harness/measure_firefox.py \
@@ -369,7 +405,7 @@ jobs:
             --raw-samples-jsonl out/cpu-samples-trackA.jsonl
 
       - name: Measure in Firefox (Track A ?all=1)
-        if: ${{ !hashFiles('out/page-absent.json') }}
+        if: steps.build.outputs.page_state != 'absent'
         shell: bash
         run: |
           python fork/ff-bisect/harness/measure_firefox.py \
@@ -513,7 +549,7 @@ jobs:
             echo "path=$(which firefox || which firefox.exe || echo MISSING)"
           fi >> "$GITHUB_OUTPUT"
 
-      - name: Measure frozen renderer in Firefox
+      - name: Measure frozen renderer in Firefox (default route)
         shell: bash
         run: |
           python fork/ff-bisect/harness/measure_firefox.py \
@@ -525,6 +561,23 @@ jobs:
             --out-dir out \
             --profile-base out/profiles \
             --raw-samples-jsonl out/cpu-samples-trackB.jsonl
+
+      - name: Measure frozen renderer in Firefox (?all=1)
+        shell: bash
+        run: |
+          # Same frozen snapshot, same renderer, ?all=1 forces the full
+          # static wall (the virtualized default head is lean). Measured on
+          # a separate fresh-profile suite so the two routes do not share a
+          # browser-cache state.
+          python fork/ff-bisect/harness/measure_firefox.py \
+            --firefox "${{ steps.ff.outputs.path }}" \
+            --geckodriver "${{ github.workspace }}/geckodriver.exe" \
+            --url "http://127.0.0.1:8091/docs/zh/contributors?all=1" \
+            --name "trackB-${{ matrix.rev }}-all1" \
+            --repeats "${{ inputs.repeats }}" \
+            --out-dir out \
+            --profile-base out/profiles-all1 \
+            --raw-samples-jsonl out/cpu-samples-trackB-all1.jsonl
 
       - name: Stop server
         if: always()

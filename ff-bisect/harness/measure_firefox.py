@@ -6,19 +6,32 @@ served page, and records:
 
   - Navigation timings (navigationStart, responseStart, domContentLoaded,
     load, firstContentfulPaint, largestContentfulPaint, document.fonts.ready)
-  - Main-thread responsiveness (long tasks via PerformanceObserver when
-    supported, a requestAnimationFrame heartbeat, max rAF gap,
-    responsiveness probes). Firefox does NOT implement PerformanceLongTaskTiming,
-    so longTaskTotal is null and longtaskSupported is false there.
-  - Per-thread CPU utilization of the Firefox process tree (psutil),
-    sampled at a fixed interval
+  - Main-thread responsiveness via the document-start probe: a
+    requestAnimationFrame heartbeat installed BEFORE any author script runs
+    (the serve harness injects probe.mjs at the top of <head>), so it
+    records the ENTIRE wall-construction freeze. It exposes
+    timeToFirstRaf (install -> first frame), inter-frame deltas only
+    (rafGaps), and maxRafGap = max(deltas). The first absolute timestamp is
+    NEVER treated as a gap.
+  - Long tasks via PerformanceObserver (Firefox does NOT implement
+    PerformanceLongTaskTiming, so longtaskSupported=false and the reporter
+    must not treat 0 as "no long tasks").
+  - Per-thread CPU utilization of the Firefox process tree (psutil).
+    Per-thread breakdowns are sampled on busy procs at a ~250 ms cadence
+    (every 5th 50 ms sample); thread CPU% is per-thread, NOT normalized by
+    logical processor count.
   - Page structure facts (DOM nodes, #wall descendants, row counts,
-    replay canvas count, image status, details count)
+    replay canvas count, image status, details count).
 
 Two navigation modes:
   - cold: a completely fresh Firefox profile (no cache, no cookies, no
     localStorage) for the FIRST navigation
   - warm: the SAME profile, SECOND navigation (browser-cache effects)
+
+Navigation is non-blocking: pageLoadStrategy='none' makes driver.get()
+return at navigationStart, so the harness can poll the probe while the page
+constructs. A hard watchdog (bounded poll) force-kills the driver if the
+page never settles, so a timed-out navigation does NOT block the runner.
 
 Requires: selenium, geckodriver on PATH, psutil. Firefox 162.x.
 """
@@ -42,9 +55,17 @@ except ImportError:
 
 DEFAULT_REPEATS = 3
 WATCHDOG_S = 15          # severe-hang watchdog (seconds)
-CPU_INTERVAL_S = 0.05    # 50 ms CPU sampling interval
+CPU_INTERVAL_S = 0.05    # 50 ms CPU sampling interval (process-level)
+CPU_THREAD_EVERY = 5     # per-thread breakdown every 5th sample (~250 ms)
 VIEWPORT_W = 1280
 VIEWPORT_H = 800
+# How long the probe runs its rAF heartbeat before it settles and marks
+# done. Must exceed the page's worst freeze. The serve harness injects the
+# probe with the same window; keep them in sync.
+PROBE_WINDOW_MS = 14000
+PROBE_SETTLE_MS = PROBE_WINDOW_MS
+# Poll step while waiting for the probe to settle.
+POLL_STEP_S = 0.25
 
 
 def log(msg):
@@ -64,13 +85,19 @@ class CpuSampler(threading.Thread):
     thread CPU percentage is per-thread (100% == one logical processor
     fully busy); it is NOT normalized by the machine's logical processor
     count.
+
+    Cadence: process-level cpu_times every `interval` (50 ms); per-thread
+    breakdowns on busy procs every `thread_every` samples (~250 ms). This
+    is documented so a reader does not mistake a 50 ms process-level sample
+    for a per-thread one.
     """
 
-    def __init__(self, root_pid, interval=CPU_INTERVAL_S):
+    def __init__(self, root_pid, interval=CPU_INTERVAL_S, thread_every=CPU_THREAD_EVERY):
         super().__init__(daemon=True)
         self.root_pid = root_pid
         self.root_pids = [root_pid] if root_pid else []
         self.interval = interval
+        self.thread_every = thread_every
         # Samples: (wall_ts, {pid: (user_cpu, sys_cpu, thread_breakdown|None)})
         # thread_breakdown is None for procs sampled at process level only.
         self.samples = []
@@ -78,8 +105,6 @@ class CpuSampler(threading.Thread):
         self.errors = []
         # How often to refresh the process tree (samples).
         self._refresh_every = 10
-        # How often to take per-thread breakdowns on busy procs (samples).
-        self._thread_every = 5
         # Per-proc thread cache to avoid re-walking on refresh.
         self._last_cpu = {}
 
@@ -126,8 +151,8 @@ class CpuSampler(threading.Thread):
                     except (psutil.NoSuchProcess, psutil.AccessDenied):
                         continue
                 # Second pass: per-thread breakdown on procs whose CPU is
-                # rising (busy), at a slower cadence.
-                if sample_count % self._thread_every == 0:
+                # rising (busy), at a ~250 ms cadence (every 5th sample).
+                if sample_count % self.thread_every == 0:
                     for pid in list(snap.keys()):
                         prev = self._last_cpu.get(pid)
                         cur = snap[pid][0] + snap[pid][1]
@@ -161,7 +186,7 @@ class CpuSampler(threading.Thread):
                 "peak_thread_cpu_pct": None, "p95_thread_cpu_pct": None,
                 "p99_thread_cpu_pct": None, "aggregate_core_eq": None,
                 "sustained_high_s": None, "high_threshold_pct": 90.0,
-                "content_procs": [], "sample_interval_s": self.interval,
+                "content_procs": [], "thread_cadence_s": self.interval * self.thread_every,
             }
         # Process-level aggregate (all samples): per-PID cpu over time.
         # Sample format: (wall_ts, {pid: (user, sys, threads|None)}).
@@ -207,9 +232,16 @@ class CpuSampler(threading.Thread):
             p95 = q(0.95)
             p99 = q(0.99)
             content_procs = sorted({pid for _, pid, _ in thread_pcts})
+            # Record WHICH thread is the busiest (pid + OS tid), so a reader
+            # does not misidentify it as "renderer main": Firefox runs
+            # renderer main, compositor, utility, and IPC threads in the same
+            # content process; the busiest thread by CPU% is not necessarily
+            # the renderer main thread.
+            peak_thread = {"pid": thread_pcts[-1][1], "tid": thread_pcts[-1][2]}
         else:
             peak = p95 = p99 = None
             content_procs = []
+            peak_thread = None
         if agg_by_ts:
             peak_agg = max(agg_by_ts.values())
             # Sustained high: longest span where aggregate >= 1 core.
@@ -234,11 +266,20 @@ class CpuSampler(threading.Thread):
             "peak_thread_cpu_pct": round(peak, 2) if peak is not None else None,
             "p95_thread_cpu_pct": round(p95, 2) if p95 is not None else None,
             "p99_thread_cpu_pct": round(p99, 2) if p99 is not None else None,
+            # Identity of the busiest thread (pid + OS tid). NOT asserted to
+            # be "renderer main": Firefox multiplexes many threads in the
+            # content process, and the busiest by CPU% may be the compositor
+            # or a worker. Record it so a reader can verify the claim.
+            "peak_thread": peak_thread,
             "aggregate_core_eq": round(peak_agg, 3) if peak_agg is not None else None,
             "sustained_high_s": round(sustained, 3),
             "high_threshold_pct": 90.0,
             "content_procs": content_procs,
-            "sample_interval_s": self.interval,
+            # Per-thread breakdown cadence is interval * thread_every
+            # (~250 ms), NOT the 50 ms process-level cadence. Document it so
+            # a reader does not misread a 50 ms sample as per-thread.
+            "process_cadence_s": self.interval,
+            "thread_cadence_s": round(self.interval * self.thread_every, 3),
             "errors": self.errors[:5],
         }
 
@@ -282,6 +323,11 @@ class FirefoxRunner:
             if v is None:
                 continue
             opts.set_preference(k, v)
+        # NON-BLOCKING navigation: driver.get() returns at navigationStart,
+        # so the harness can poll the document-start probe while the page
+        # constructs. Without this, get() blocks on load and the harness
+        # never sees the freeze (the old bug).
+        opts.page_load_strategy = "none"
         return opts
 
     def start(self):
@@ -303,118 +349,73 @@ class FirefoxRunner:
 
 
 # ---------------------------------------------------------------------------
-# In-page instrumentation: we inject a script via execute_async_script that
-# collects timings, long tasks, rAF heartbeat, and structure facts.
+# Document-start probe reader: poll window.__ffProbe.done
 # ---------------------------------------------------------------------------
-INSTRUMENT_JS = r"""
-const done = arguments[arguments.length - 1];
-const out = { nav: {}, longTasks: [], rafGaps: [], probes: [], structure: {}, errors: [], longtaskSupported: false, longTaskTotal: null, longTaskCount: null };
-const perf = window.performance;
-try {
-  const nt = perf.getEntriesByType('navigation')[0] || {};
-  out.nav = {
-    navigationStart: nt.startTime || 0,
-    responseStart: nt.responseStart || 0,
-    domContentLoaded: nt.domContentLoadedEventEnd || 0,
-    load: nt.loadEventEnd || 0,
-    type: nt.type || ''
-  };
-  const n = perf.getEntriesByName('navigation', 'navigation')[0];
-  if (n) out.nav.navigationStartAbs = n.startTime || 0;
-} catch (e) { out.errors.push('nav:' + e); }
+def wait_for_probe(driver, deadline, step=POLL_STEP_S):
+    """Poll window.__ffProbe.done until it is true or the deadline passes.
 
-// Paint timings
-try {
-  const paints = perf.getEntriesByType('paint');
-  for (const p of paints) out.nav['paint_' + p.name] = p.startTime;
-} catch (e) { out.errors.push('paint:' + e); }
-// Largest Contentful Paint
-try {
-  let lcp = null;
-  new PerformanceObserver((list) => {
-    const entries = list.getEntries();
-    if (entries.length) lcp = entries[entries.length - 1].startTime;
-  }).observe({ type: 'largest-contentful-paint', buffered: true });
-  setTimeout(() => { out.nav.lcp = lcp; }, 2000);
-} catch (e) { out.errors.push('lcp:' + e); }
+    Returns (probe_dict_or_None, timed_out). On timeout the caller must
+    force-kill the driver (a timed-out navigation must NOT block the
+    runner).
+    """
+    while time.monotonic() < deadline:
+        try:
+            done = driver.execute_script("return !!(window.__ffProbe && window.__ffProbe.done);")
+            if done:
+                probe = driver.execute_script(
+                    "return JSON.stringify(window.__ffProbe);")
+                try:
+                    return json.loads(probe), False
+                except (TypeError, json.JSONDecodeError):
+                    return None, False
+        except Exception:  # noqa: BLE001
+            # The page may not have a window yet (navigation in progress);
+            # keep polling. A real transport error surfaces at the deadline.
+            pass
+        time.sleep(step)
+    return None, True
 
-// Long tasks. Firefox does not implement PerformanceLongTaskTiming (the
-// "longtask" entry type), so observe() throws. Record supported=false and
-// leave longTasks empty; the reporter must not treat 0 as "no long tasks".
-let longtaskSupported = false;
-try {
-  new PerformanceObserver((list) => {
-    for (const e of list.getEntries()) {
-      out.longTasks.push({ start: e.startTime, dur: e.duration });
-    }
-  }).observe({ type: 'longtask', buffered: true });
-  longtaskSupported = true;
-} catch (e) { out.errors.push('longtask:' + e); }
-out.longtaskSupported = longtaskSupported;
-out.longTaskTotal = longtaskSupported
-  ? out.longTasks.reduce((a, t) => a + t.dur, 0)
-  : null;
-out.longTaskCount = longtaskSupported ? out.longTasks.length : null;
 
-// rAF heartbeat: track gaps between frames for 5s (watchdog window)
-try {
-  let last = 0;
-  const tick = (t) => {
-    if (last) out.rafGaps.push(t - last);
-    last = t;
-    if (t < 5000) requestAnimationFrame(tick);
-  };
-  requestAnimationFrame(tick);
-} catch (e) { out.errors.push('raf:' + e); }
+def force_kill_driver(runner):
+    """Best-effort kill of the driver and its Firefox process tree.
 
-// Responsiveness probes: measure event-loop latency at intervals
-try {
-  let probes = [];
-  const probe = () => {
-    const t0 = performance.now();
-    setTimeout(() => probes.push(performance.now() - t0), 0);
-  };
-  for (let i = 0; i < 20; i++) setTimeout(probe, i * 100);
-  setTimeout(() => { out.probes = probes; }, 2300);
-} catch (e) { out.errors.push('probe:' + e); }
-
-// document.fonts.ready
-try {
-  document.fonts.ready.then(() => { out.nav.fontsReady = performance.now(); });
-} catch (e) { out.errors.push('fonts:' + e); }
-
-// Structure facts (read after load settles)
-setTimeout(() => {
-  try {
-    const wall = document.getElementById('wall');
-    const root = document.documentElement;
-    out.structure = {
-      domNodes: root.getElementsByTagName('*').length,
-      wallDescendants: wall ? wall.getElementsByTagName('*').length : -1,
-      wallRows: wall ? wall.querySelectorAll('table.cw tbody tr, .cw-list tbody tr').length : -1,
-      wallVirtualizedRows: wall ? wall.querySelectorAll('.cw-list tbody tr').length : -1,
-      cwPart: wall ? wall.querySelectorAll('.cw-part').length : -1,
-      details: document.querySelectorAll('details').length,
-      imgs: document.querySelectorAll('img').length,
-      imgFailed: Array.from(document.querySelectorAll('img')).filter(i => i.complete && !i.naturalWidth).length,
-      replayCanvas: document.querySelectorAll('#replay canvas').length,
-      hasReplayHidden: (() => { const r = document.getElementById('replay'); return r ? r.hidden : null; })(),
-      hasWallJson: !!document.querySelector('#wall .cw-list'),
-      title: document.title,
-      finalUrl: location.href,
-      lang: document.documentElement.lang,
-    };
-  } catch (e) { out.errors.push('structure:' + e); }
-}, 3000);
-
-// Return after the settle window. maxRafGap is computed here from the
-// collected rafGaps deltas (NOT via a racing setTimeout), so it always
-// reflects the largest actual frame gap within the heartbeat window.
-setTimeout(() => {
-  out.nav.maxRafGap = out.rafGaps.length ? Math.max(...out.rafGaps) : 0;
-  done(JSON.stringify(out));
-}, 5100);
-"""
+    A timed-out navigation leaves the driver in a state where quit() hangs
+    (it waits on a dead/hung browser). Force-kill the Firefox tree, then
+    stop the driver's service (geckodriver) WITHOUT calling quit() — quit()
+    would block trying to talk to the dead browser. The runner then
+    proceeds to the next repetition.
+    """
+    pids = []
+    if runner.driver is not None:
+        try:
+            pids = find_firefox_pids()
+        except Exception:  # noqa: BLE001
+            pids = []
+    # Kill the Firefox tree first (the driver is an HTTP client of it).
+    for pid in pids:
+        try:
+            p = psutil.Process(pid)
+            for child in p.children(recursive=True):
+                try:
+                    child.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+            p.kill()
+        except Exception:  # noqa: BLE001
+            pass
+    # Then tear down the geckodriver service. quit() would block on the dead
+    # browser; stop the service directly and dispose the client.
+    if runner.driver is not None:
+        try:
+            if getattr(runner.driver, "service", None) is not None:
+                runner.driver.service.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            runner.driver.stop_client()
+        except Exception:  # noqa: BLE001
+            pass
+        runner.driver = None
 
 
 def find_firefox_pids():
@@ -453,35 +454,50 @@ def measure_firefox(runner, url, label, fresh_profile, out_dir):
     sampler.start()
 
     nav_result = {"label": label, "mode": "cold" if fresh_profile else "warm"}
+    # Deadline is activated BEFORE navigation: a timed-out nav must be
+    # detected, and must NOT block the runner (it is force-killed).
+    deadline = time.monotonic() + WATCHDOG_S
+    nav_start = time.monotonic()
     try:
-        # Navigate with watchdog
-        nav_start = time.monotonic()
+        # pageLoadStrategy='none': returns at navigationStart. The
+        # document-start probe (injected by the serve harness) is already
+        # installed and running its rAF heartbeat.
         driver.get(url)
-        # Wait for the page to reach a settled state (up to watchdog)
-        deadline = time.monotonic() + WATCHDOG_S
-        # Inject instrumentation
-        result = driver.execute_async_script(INSTRUMENT_JS, 5100 + 5000)
-        data = json.loads(result)
-        nav_result.update(data)
-        # Detect hung / unresponsive
-        nav_result["hung"] = time.monotonic() > deadline
+        nav_result["nav_start"] = nav_start
+        # Poll the probe until it settles or the watchdog fires.
+        probe, timed_out = wait_for_probe(driver, deadline)
+        if probe is not None:
+            nav_result.update(probe)
+        # Detect hung / unresponsive: the page never settled within the
+        # watchdog. The probe may have partial data (its errors array).
+        nav_result["hung"] = timed_out or time.monotonic() > deadline
+        if timed_out:
+            nav_result.setdefault("errors", []).append(
+                "probe did not settle within watchdog (hung); driver force-killed")
         # Record wall-clock load window for CPU analysis. The window STARTS
         # at navigation (not browser launch), so browser startup CPU is not
         # attributed to the page. nav_start is monotonic; the sampler's
         # samples are also monotonic, so they can be sliced on it.
-        nav_result["nav_start"] = nav_start
         nav_result["nav_end"] = time.monotonic()
         nav_result["wall_start"] = nav_start
         nav_result["wall_end"] = time.monotonic()
     except Exception as e:  # noqa: BLE001
         nav_result["error"] = str(e)
         nav_result["hung"] = True
+        nav_result["nav_start"] = nav_start
         nav_result["nav_end"] = time.monotonic()
-        nav_result["wall_start"] = nav_start if "nav_start" in nav_result else t_start
+        nav_result["wall_start"] = nav_start
         nav_result["wall_end"] = time.monotonic()
+        if time.monotonic() >= deadline:
+            # The exception itself is the hang (get() blocked past deadline);
+            # force-kill so the runner proceeds.
+            nav_result.setdefault("errors", []).append(
+                "navigation exception after deadline; force-killing driver")
+            force_kill_driver(runner)
     finally:
         sampler.stop()
-        runner.stop()
+        if runner.driver is not None:
+            runner.stop()
 
     # CPU analysis, bounded to the navigation window (excludes browser
     # startup). The sampler keeps all samples; analyze() slices by wall time.
@@ -542,6 +558,10 @@ def main():
     ap.add_argument("--viewport-w", type=int, default=VIEWPORT_W)
     ap.add_argument("--viewport-h", type=int, default=VIEWPORT_H)
     ap.add_argument("--firefox-version", default="162")
+    ap.add_argument("--watchdog-s", type=float, default=WATCHDOG_S,
+                    help="severe-hang watchdog (seconds); the probe must settle within this")
+    ap.add_argument("--probe-window-ms", type=int, default=PROBE_WINDOW_MS,
+                    help="probe rAF heartbeat window (ms); must match the serve harness")
     ap.add_argument("--raw-samples-jsonl", default="", help="path to write raw CPU samples (JSONL)")
     args = ap.parse_args()
 

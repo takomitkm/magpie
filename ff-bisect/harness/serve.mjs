@@ -28,10 +28,16 @@ import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { join, normalize, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { injectProbe, probeWindowFromEnv } from "./probe.mjs";
 
 const [, , pubArg, portArg] = process.argv;
 const pub = normalize(pubArg);
 const port = Number(portArg || 0);
+// Document-start probe window: how long to run the rAF heartbeat and when
+// to read the settle facts. Must exceed the page's worst freeze so the
+// probe is still alive to record it. The measurement harness sets these via
+// env so they match its own polling window.
+const [PROBE_WINDOW_MS, PROBE_SETTLE_MS] = probeWindowFromEnv();
 
 const TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -142,6 +148,9 @@ async function handle(req, res) {
     if (wall) {
       body = body.replace(/<div id="wall">[\s\S]*?<\/div>/, () => `<div id="wall">${wall}</div>`);
     }
+    // Inject the document-start probe BEFORE author scripts run, so the rAF
+    // heartbeat captures the entire wall-construction freeze.
+    body = injectProbe(body, PROBE_WINDOW_MS, PROBE_SETTLE_MS);
     res.writeHead(200, { "content-type": TYPES[".html"] });
     res.end(body);
     return;

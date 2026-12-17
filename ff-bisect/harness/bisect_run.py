@@ -9,7 +9,9 @@ renderer regressions.
 Severe-regression criteria (a revision is BAD when the frozen-data default
 route's median representative row meets ANY of these):
   - load_ms >= 2000
-  - maxRafGap_ms >= 500 (main-thread stall)
+  - maxFrameStall_ms >= 500 (main-thread frame stall: the freeze before the
+    first frame OR the worst inter-frame gap)
+  - maxRafGap_ms >= 500 (worst inter-frame gap)
   - longTaskTotal_ms >= 1500   (null on Firefox: no Long Tasks API, so it
     contributes no evidence — not 0, not a GOOD signal)
 The original peak_thread_cpu_pct >= 50 criterion is NOT used: the peak
@@ -35,6 +37,10 @@ import statistics
 
 CRITERIA = {
     "load": 2000.0,
+    # maxFrameStall = max(timeToFirstRaf, maxRafGap): the worst single
+    # main-thread frame stall, whether it is the freeze before the first
+    # frame or a later inter-frame gap. This is the true freeze signal.
+    "maxFrameStall": 500.0,
     "maxRafGap": 500.0,
     "longTaskTotal": 1500.0,
 }
@@ -83,7 +89,8 @@ def classify(metrics):
 
 
 NUMERIC_FIELDS = ["load", "domContentLoaded", "responseStart", "paint_first-contentful-paint",
-                  "lcp", "fontsReady", "maxRafGap", "peak_thread_cpu_pct", "p95_thread_cpu_pct",
+                  "lcp", "fontsReady", "maxRafGap", "timeToFirstRaf", "maxFrameStall",
+                  "peak_thread_cpu_pct", "p95_thread_cpu_pct",
                   "p99_thread_cpu_pct", "aggregate_core_eq", "sustained_high_s",
                   "longTaskTotal", "longTaskCount"]
 
@@ -186,7 +193,7 @@ def main():
         "first_bad": first_bad,
         "non_monotonic": nonmono,
         "bad_candidate_initial": args.bad_candidate,
-        "method": "frozen-data (Track B) predicate: load>=2000ms OR maxRafGap>=500ms OR longTaskTotal>=1500ms (null=unsupported on Firefox); peak CPU and domNodes are NOT used",
+        "method": "frozen-data (Track B) predicate: load>=2000ms OR maxFrameStall>=500ms OR maxRafGap>=500ms OR longTaskTotal>=1500ms (null=unsupported on Firefox); peak CPU and domNodes are NOT used. maxFrameStall=max(timeToFirstRaf, maxRafGap) is the true freeze signal.",
     }
     with open(os.path.join(args.out_dir, "bisect-result.json"), "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)

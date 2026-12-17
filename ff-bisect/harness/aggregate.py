@@ -41,7 +41,7 @@ def load_results(results_dir):
         track = "trackA" if name.startswith("trackA") else ("trackB" if name.startswith("trackB") else None)
         if not track:
             continue
-        # name = trackA-<rev>-<route> or trackB-<rev>
+        # name = trackA-<rev>-<route> or trackB-<rev>[-<route>]
         parts = name.split("-")
         rev = None
         route = "default"
@@ -53,7 +53,13 @@ def load_results(results_dir):
             else:
                 rev = parts[1] if len(parts) >= 2 else "?"
         else:
-            rev = parts[1] if len(parts) >= 2 else "?"
+            # trackB-<rev> (default) | trackB-<rev>-all1
+            if len(parts) >= 3:
+                rev = parts[1]
+                route = "-".join(parts[2:])
+            else:
+                rev = parts[1] if len(parts) >= 2 else "?"
+                route = "default"
         for r in d.get("results", []):
             mode = r.get("mode", "cold")
             out[track].setdefault(rev, {}).setdefault(route, {}).setdefault(mode, []).append(r)
@@ -75,7 +81,8 @@ def summarize_measurements(ms):
     if not ms:
         return {}
     keys = ["load", "domContentLoaded", "responseStart",
-            "paint_first-contentful-paint", "lcp", "fontsReady", "maxRafGap"]
+            "paint_first-contentful-paint", "lcp", "fontsReady", "maxRafGap",
+            "timeToFirstRaf", "maxFrameStall"]
     res = {}
     navs = [m.get("nav", {}) for m in ms]
     for k in keys:
@@ -154,7 +161,8 @@ def main():
 
     mh = ["track", "revision", "route", "mode", "load", "domContentLoaded",
           "responseStart", "paint_first-contentful-paint", "lcp", "fontsReady",
-          "maxRafGap", "peak_thread_cpu_pct", "p95_thread_cpu_pct",
+          "maxRafGap", "timeToFirstRaf", "maxFrameStall",
+          "peak_thread_cpu_pct", "p95_thread_cpu_pct",
           "p99_thread_cpu_pct", "aggregate_core_eq", "sustained_high_s",
           "longTaskTotal", "longTaskCount", "longtaskSupported", "hung", "n"]
     write_csv(os.path.join(args.out_dir, "revision-metrics.csv"), metrics_rows, mh)
@@ -171,7 +179,8 @@ def main():
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
     nh = ["track", "revision", "route", "mode", "run", "load", "domContentLoaded",
-          "responseStart", "paint_first-contentful-paint", "lcp", "fontsReady", "maxRafGap"]
+          "responseStart", "paint_first-contentful-paint", "lcp", "fontsReady", "maxRafGap",
+          "timeToFirstRaf", "maxFrameStall"]
     write_csv(os.path.join(args.out_dir, "navigation-timings.jsonl"), nav_rows, nh)
     # navigation-timings.jsonl proper
     with open(os.path.join(args.out_dir, "navigation-timings.jsonl"), "w", encoding="utf-8") as f:

@@ -29,11 +29,13 @@
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { join, normalize, extname, resolve, sep } from "node:path";
+import { injectProbe, probeWindowFromEnv } from "./probe.mjs";
 
 const [, , siteArg, frozenArg, portArg] = process.argv;
 const siteDir = resolve(siteArg);
 const frozenDir = resolve(frozenArg);
 const port = Number(portArg || 0);
+const [PROBE_WINDOW_MS, PROBE_SETTLE_MS] = probeWindowFromEnv();
 
 const TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -160,6 +162,8 @@ async function handle(req, res) {
     if (wall) {
       body = body.replace(/<div id="wall">[\s\S]*?<\/div>/, () => `<div id="wall">${wall}</div>`);
     }
+    // Inject the document-start probe (see serve.mjs).
+    body = injectProbe(body, PROBE_WINDOW_MS, PROBE_SETTLE_MS);
     res.writeHead(200, { "content-type": TYPES[".html"] });
     res.end(body);
     return;

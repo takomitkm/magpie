@@ -144,14 +144,28 @@ def unlinked_of(commits):
     return out
 
 
-def clone_plugins(url, dest):
-    """Bare clone of the public plugins repo (no token needed)."""
+def clone_plugins(url, dest, rev=None):
+    """Bare clone of the public plugins repo (no token needed).
+
+    rev pins the plugins revision so the frozen snapshot is reproducible:
+    credits.mjs reads commitLogins/issueAuthors keyed by plugins SHA, so a
+    moving main head would change the resolved identity sets between runs.
+    """
     if not os.path.isdir(dest):
         os.makedirs(dest, exist_ok=True)
     bare = os.path.join(dest, "plugins.git")
     if not os.path.isdir(bare):
         git(["git", "clone", "--quiet", "--bare", "--single-branch",
              "--branch", "main", url, bare])
+    if rev:
+        # Check out the pinned revision in the bare repo (detached).
+        res = git(["git", "--git-dir", bare, "rev-parse", f"{rev}^{{commit}}"])
+        if res.returncode != 0:
+            log(f"WARNING: pinned plugins rev {rev} not found; using main head")
+        else:
+            git(["git", "--git-dir", bare, "fetch", "--quiet", "origin", rev])
+            git(["git", "--git-dir", bare, "checkout", "--quiet", rev])
+            git(["git", "--git-dir", bare, "reset", "--hard", "--quiet", rev])
     return bare
 
 
@@ -334,6 +348,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--magpie", required=True, help="path to magpie checkout at the frozen-data revision")
     ap.add_argument("--plugins-url", default=f"https://github.com/{PLUGINS}.git")
+    ap.add_argument("--plugins-rev", default="",
+                    help="pin the plugins repo to this commit (reproducible frozen "
+                         "snapshot). Blank = main head at collect time (non-deterministic).")
     ap.add_argument("--out", required=True)
     ap.add_argument("--gh-token-env", default="GITHUB_CREDENTIALS",
                     help="env var holding the token (set ONLY in the collect step)")
@@ -346,9 +363,10 @@ def main():
     # 1. Enumerate the data the build needs (token-free).
     magpie = magpie_commits(args.magpie)
     log(f"magpie commits: {len(magpie)}")
-    plugins_bare = clone_plugins(args.plugins_url, os.path.join(args.out, "cache"))
+    plugins_bare = clone_plugins(args.plugins_url, os.path.join(args.out, "cache"), args.plugins_rev)
     plug = plugins_commits(plugins_bare)
     log(f"plugins commits: {len(plug)}")
+    plugins_head = git(["git", "--git-dir", plugins_bare, "rev-parse", "HEAD"]).stdout.strip()
 
     mrefs = refs_of(magpie, MAGPIE)
     pref = refs_of(plug, PLUGINS)
@@ -412,12 +430,22 @@ def main():
     manifest = {
         "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "magpie_revision": git(["git", "-C", args.magpie, "rev-parse", "HEAD"]).stdout.strip(),
+        # Provenance: the plugins repo is pinned so the frozen snapshot is
+        # reproducible (credits.mjs reads identity sets keyed by plugins SHA).
+        "plugins_revision": plugins_head,
+        "plugins_rev_pinned": bool(args.plugins_rev),
         "counts": {
             "magpie_commits": len(magpie), "plugins_commits": len(plug),
             "refs": len(all_refs), "magpie_refs": len(mrefs), "plugins_refs": len(pref),
             "unlinked": len(all_unlinked), "magpie_unlinked": len(munl), "plugins_unlinked": len(punl),
             "issue_authors": len(issue_authors), "commit_authors": len(commit_authors),
             "x_accounts": len(x_accounts), "discord_accounts": len(discord_accounts),
+            # Resolved vs unresolved provenance: issue_authors keys are
+            # "repo#n"; a key whose value is "" stayed unresolved (repo#n has
+            # no author login we could map — e.g. deleted user). Recording
+            # both makes the completeness claim auditable.
+            "issue_authors_resolved": sum(1 for v in issue_authors.values() if v),
+            "issue_authors_unresolved": sum(1 for v in issue_authors.values() if not v),
         },
         "requests": requests,
         "rate_limit_last": rl_last,

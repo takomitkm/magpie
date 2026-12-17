@@ -33,6 +33,14 @@ def true_max_raf_gap(raf_gaps):
     raf_gaps = [t0, t1, ...] with t in performance.now() ms. The first
     gap is t0 - 0 (freeze before the first frame); consecutive gaps are
     t[i] - t[i-1]. Returns the max, or None for empty.
+
+    NOTE: this is the OLD format (run 49888891828), where the raw rafGaps
+    stored ABSOLUTE timestamps and the harness computed maxRafGap via a
+    racing setTimeout. For old data, t[0] genuinely IS the pre-first-frame
+    freeze, so including it is correct. The NEW harness (probe.mjs) stores
+    inter-frame deltas only and exposes timeToFirstRaf separately, so this
+    function must NOT be applied to new-format rafGaps (it would double
+    count the first frame).
     """
     if not raf_gaps:
         return None
