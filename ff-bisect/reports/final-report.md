@@ -1,0 +1,152 @@
+# Final report — Magpie contributors page (Bug 2104915 research line)
+
+**Status: DRAFT.** Sections A–E and the qualitative part of F are supported by
+the audits and the diagnostic run below. The quantitative historical figures
+in D/F will be filled from full run **49962554436** (dispatched 2026-12-17,
+86 revisions, corrected document-start probe) once it completes and its
+artifacts are analyzed. Anything not yet evidenced is marked `PENDING` /
+`UNKNOWN`, never asserted.
+
+**Runs**
+- Invalidated (old harness, observer after load): 49888891828 — build-history
+  findings usable; freeze verdicts not usable.
+- Methodology validation (8/8 green): 49944020099 — probe fix proven.
+- Diagnostic matrix (9/9 green, 5 cold runs/condition): 49960540172.
+- Full historical matrix: 49962554436 (`PENDING`).
+
+## A. Page generation mechanism
+See `docs/page-generation-architecture.md` (source-grounded). In brief:
+
+1. `credits-cli.mjs wall` builds `contributors.json` from Magpie git history +
+   tags, plugins main/dist, npm registry, GitHub GraphQL identity data, and
+   four static identity txt files; it emits `en/zh/ja[-head].html`,
+   `wall.json`, `replay.json`, `c/<id>.json`, `deck.json`.
+2. **Critical:** `wall` forces exit 0 even on failure (`[P]:146`, `[V]:588`);
+   exit code is NOT a completeness signal. Output must be verified by file
+   existence, JSON structure, counts, and SHA-256.
+3. Worker `withWall()` (`worker.js:373-383` / `[V]:495-513`) injects the
+   generated table into `#wall` via HTMLRewriter; default serves
+   `<lang>-head.html`, `?all=1` serves the full `<lang>.html`.
+4. Browser: `wall.js` virtualizes the default wall using `wall.json` (Fenwick
+   tree, ~25 mounted rows) or falls back to the static table for `?all=1`;
+   `contributors-replay.js` conditionally autoplays the replay
+   (`docs/page-generation-architecture.md` §8).
+
+## B. Data integrity
+See `docs/data-provenance.md`. Identity caches are collected in a token-only
+job (6900 issueAuthors / 293 commitAuthors / 155 xAccounts / 5 discord in
+run 49888891828) and seeded into the build so it runs token-free and
+complete (3577 people in the frozen snapshot, vs 2748 with no caches).
+The collector now emits a `coverage` block with explicit resolved /
+unavailable keys. **Remaining gaps:** plugins dist + npm metadata not pinned;
+identity-config checksums and repeat-build determinism not yet implemented;
+"3577" is an outcome, not a constant. No token in any artifact (verified by
+the collect job's "no token leaked" step in past runs).
+
+## C. Historical structure changes
+See `docs/historical-analysis.md` (all six commits audited by actual diff):
+
+| Date (UTC) | Commit | Change |
+|---|---|---|
+| 2026-11-28 09:51 | `4168833c` | replay set + music + checked-X + avatars; new `contributors-x.txt` |
+| 2026-11-28 11:29 | `7b4e8f5e` | `.cw-part` (content-visibility:auto) + finder/perf |
+| 2026-11-28 11:33 | `ac130cbd` | plugin histories/releases merged into the wall (data growth) |
+| 2026-12-12 10:33 | `5c5d09b289` | **one alias line only** — no performance change |
+| 2026-12-14 12:19 | `4aa95364d7` | **Go gateway fix, no site change** (parent of 8d91dd01) |
+| 2026-12-14 13:19 | `8d91dd01b9` | virtualization: `-head.html` + `wall.json` + ~25 virtual rows + replay atlases (3 canvases) |
+
+Upstream commit-message numbers (3493 people, 82364 DOM, 49 KB head, 2332→3
+canvases, FPS/search timings) are reported by the author but **unverifiable
+from the diff alone**; this study's own measurements are the probe data below.
+
+## D. Firefox measurement results
+
+### Diagnostic (run 49960540172, 5 cold runs/condition) — COMPLETE
+See `reports/diagnostic-report.md`. Summary:
+
+| Condition | Structure | firstRafDelay median / range (ms) | max inter-frame gap |
+|---|---|---|---|
+| D1 full static wall (`5c5d09b289`) | 83k DOM / 3547 rows | 963 / 853–5571 | ≤395 ms |
+| D2 `.cw-part` wall (`7b4e8f5e`) | 51k DOM / 2624 rows | 789 / 541–828 | ≤303 ms |
+| D3 virtualized default (`8d91dd01`) | 296 DOM / 2 rows | 814 / 68–3524 | ≤267 ms |
+| D4 `?all=1` (`8d91dd01`) | 84k DOM / 3587 rows | 781 / 701–867 | — |
+
+**Key:** `maxFrameStall == timeToFirstRaf` in every run; inter-frame gaps stay
+below 400 ms. The large stall is a freeze BEFORE the first frame, not a
+multi-second rAF gap. D3's ~3 s stalls occur on a 296-DOM page with
+`responseStart=5–7 ms` and DCL/FCP ~3 s — runner/browser startup noise, not
+wall cost. All numbers are highly variable.
+
+### Full historical matrix (run 49962554436)
+`PENDING` — will report Track A / Track B separately with n, median, IQR,
+P95/P99, raw paths, per-revision structure, and error/hung samples. The
+analyzer is `harness/analyze_diagnostic.py` (cold/warm separated).
+
+## E. Causal analysis
+- **Large static DOM (hypothesis A): SUPPORTED as a correlate.** Pre-virtualization
+  revisions have 51k–84k DOM and ~0.8–1.0 s first-frame delay (higher in
+  outlier runs); virtualized default has 296 DOM and typically 68–158 ms.
+  But without a profiler sample this is correlation, not thread-level proof.
+- **`.cw-part` / content-visibility (B): PARTIAL.** It adds grouping and
+  `content-visibility:auto`; D2 has less DOM than D1 but similar stall
+  medians. Does not eliminate the freeze.
+- **Replay (C): NOT ISOLATED YET.** The replay autoplay conditions were
+  verified from source (IntersectionObserver ≥35% visible + quiet + not
+  reduced-motion + no user interaction). C1–C8 test-only flags are
+  implemented + unit-tested (`ffNoWall`, `ffPauseReplay`), but the browser
+  contrasts have not been measured. No replay cost claim yet.
+- **Images/fonts (D): NOT PROVEN.** Resource timing collected; no attribution
+  to images/fonts established.
+- **Virtualization (E): PARTIAL FIX, STRUCTURALLY VERIFIED.** Default route
+  drops to 296 DOM / 2 rows / 3 canvases; `?all=1` still renders the full
+  84k-DOM wall. The earlier claim that "virtualized default still freezes
+  2–10 s" is NOT supported by the corrected probe data (those were old
+  broken-rAF artifacts and runner-noise outliers).
+
+## F. Is there a first-bad commit?
+**No.** Conditions for a valid git bisect are not met:
+
+- GOOD baseline: none — every measured pre-virtualization full-wall revision
+  stalls ≥500 ms at least sometimes; the virtualized default is the only lean
+  state and it is a different route, not a "previous GOOD version".
+- BAD baseline: all measured revisions cross the threshold in some runs.
+- Predicate stability: FAIL — firstRafDelay spans 68–5571 ms within one
+  condition; 3–5 reps cannot classify a revision deterministically.
+- The aggregate's `first_bad=5c5d09b289` (runs 49944020099/49960540172) is an
+  artifact of a non-monotonic 2-BAD/1-GOOD 3-revision sample; `5c5d09b289` is
+  itself a ONE-LINE ALIAS DATA change with no page-code effect.
+
+The correct explanation is cumulative wall growth (`4168833c`→`7b4e8f5e`→
+`ac130cbd`) plus measurement variance, not a single regression commit.
+Full-run data (49962554436) will be checked for consistency with this; if it
+shows the same non-monotonicity, the conclusion stands.
+
+## G. Fix suggestions (cautious, evidence-linked)
+1. **Never trust `wall` exit 0** — make the build fail non-zero on error and
+   verify output counts/SHA in CI. Code: `credits-cli.mjs` top-level catch
+   (`[P]:146`/`[V]:588`) + workflow build step. Test: deliberately break git
+   log and assert non-zero + no stale output. Side effect: current deploy
+   scripts that ignore build errors will start failing loudly (desired).
+2. **Make replay autoplay respect long main-thread work** — the conditional
+   autoplay (`contributors-replay.js:952-970`) starts after a 150 ms quiet
+   window, which can fire right before a long layout; gate on a real idle
+   signal / `requestIdleCallback` and test with the C1–C8 paused-replay
+   control. Side effect: replay may start later for some readers.
+3. **Keep the virtualized default as the production path** — it is the only
+   structurally lean state (296 DOM). Ensure `?all=1` is not linked as the
+   primary experience. Test: structure validation on both routes.
+4. **Freeze external inputs** (plugins dist, npm metadata, identity configs)
+   and add a repeat-build determinism check (`docs/data-provenance.md`).
+   Test: two builds from the same snapshot must hash-match after normalizing
+   `generated`.
+
+Do NOT propose rewriting the whole page; the lean default already exists.
+
+## H. Limitations
+See `docs/limitations.md`: no profiler/ETW thread attribution; no C1–C8
+browser run; real production page NOT measured (BiDi preload registers but
+does not execute in the current toolchain — documented attempt with validity
+gate); Node/npm versions unpinned; full-run quantitative results PENDING.
+
+All raw data paths, job IDs, and SHA-256 references will be listed in the
+artifacts-branch archive (`2104915/magpie-contributors/ff-bisect-end-to-end/`).
