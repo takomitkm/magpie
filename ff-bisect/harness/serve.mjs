@@ -28,7 +28,7 @@ import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { join, normalize, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { injectProbe, probeWindowFromEnv } from "./probe.mjs";
+import { injectProbe, probeWindowFromEnv, applyTestFlags } from "./probe.mjs";
 
 const [, , pubArg, portArg] = process.argv;
 const pub = normalize(pubArg);
@@ -145,13 +145,21 @@ async function handle(req, res) {
       return;
     }
     let body = page.toString("utf8");
-    if (wall) {
+    // TEST-ONLY interventions (task 9.2 C1-C8), via a tested pure function.
+    const noWall = u.searchParams.get("ffNoWall") === "1";
+    const pauseReplay = u.searchParams.get("ffPauseReplay") === "1";
+    if (!noWall && wall) {
       body = body.replace(/<div id="wall">[\s\S]*?<\/div>/, () => `<div id="wall">${wall}</div>`);
     }
+    body = applyTestFlags(body, { noWall, pauseReplay });
     // Inject the document-start probe BEFORE author scripts run, so the rAF
     // heartbeat captures the entire wall-construction freeze.
     body = injectProbe(body, PROBE_WINDOW_MS, PROBE_SETTLE_MS);
-    res.writeHead(200, { "content-type": TYPES[".html"] });
+    const testFlags = { ffNoWall: noWall, ffPauseReplay: pauseReplay };
+    res.writeHead(200, {
+      "content-type": TYPES[".html"],
+      "x-ff-test-flags": JSON.stringify(testFlags),
+    });
     res.end(body);
     return;
   }

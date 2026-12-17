@@ -194,6 +194,26 @@ export function injectProbe(html, windowMs = 14000, quietMs = 3000) {
   return s + html;
 }
 
+/**
+ * TEST-ONLY feature switches (task 9.2 C1-C8). Pure function so it can be
+ * unit-tested independently of the server. Never edits renderer source:
+ *   - noWall: leave the #wall placeholder empty (skip server injection);
+ *   - pauseReplay: remove the replay script tag only (wall DOM untouched).
+ * The caller decides whether to inject a wall fragment before calling this.
+ */
+export function applyTestFlags(body, { noWall = false, pauseReplay = false } = {}) {
+  let out = body;
+  if (noWall) {
+    // Empty the injected wall if the caller already put one in; the caller
+    // also skips injection. This makes the function idempotent and safe.
+    out = out.replace(/<div id="wall">[\s\S]*?<\/div>/, '<div id="wall"></div>');
+  }
+  if (pauseReplay) {
+    out = out.replace(/<script[^>]*contributors-replay\.js[^>]*><\/script>/gi, "");
+  }
+  return out;
+}
+
 /** Parse FF_PROBE_WINDOW_MS / FF_PROBE_QUIET_MS from env (Node-side). */
 export function probeWindowFromEnv() {
   const w = Number(process.env.FF_PROBE_WINDOW_MS || 14000);

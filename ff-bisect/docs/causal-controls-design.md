@@ -1,7 +1,6 @@
 # Causal-control experiment design (C1–C8)
 
-Status: **DESIGNED, NOT YET RUN**. These are test-only interventions on the
-serving harness, not features of the production page. They must be reported
+Status: **FLAGS IMPLEMENTED + UNIT-TESTED (9 checks); C1–C8 BROWSER RUN NOT YET DONE.** These are test-only interventions on the serving harness, not features of the production page. They must be reported separately from production behavior.
 separately from production behavior.
 
 ## Goal
