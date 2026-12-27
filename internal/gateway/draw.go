@@ -798,6 +798,15 @@ type drawn struct {
 	// tokens when it didn't say what they were of
 	Tokens catalog.MediaUse
 	textIn int
+	// Some adapters choose a different model for edits.
+	wireModel string
+}
+
+func (out drawn) refusalModel(p provider.Provider, model string) string {
+	if out.wireModel != "" {
+		return out.wireModel
+	}
+	return provider.UpstreamName(p, model)
 }
 
 // drawTokens is gpt-image's split of a call's tokens.
@@ -1007,7 +1016,7 @@ func (s *Server) imagesIn(edit bool, format func(r *http.Request, model string) 
 			// model, or its moderation turned the prompt or images away,
 			// which another vendor may take (mediaRefused, #11111); any
 			// other refusal of the request itself is the request's
-			if err == nil || ctx.Err() != nil || i+1 == len(tries) || !retryableOn(drew, code, []byte(err.Error()), m.Model) && !mediaRefused(code, err) {
+			if err == nil || ctx.Err() != nil || i+1 == len(tries) || !retryableOn(drew, code, []byte(err.Error()), out.refusalModel(drew, m.Model)) && !mediaRefused(code, err) {
 				break
 			}
 			skipped = append(skipped, m.Provider.ID+"/"+m.Model+": "+err.Error())
@@ -1548,7 +1557,7 @@ func (s *Server) drawOnAccounts(ctx context.Context, r *http.Request, p provider
 			}
 		}
 		// another account at the same vendor meets the same moderation
-		if err == nil || ctx.Err() != nil || i+1 == len(cs) || mediaRefused(code, err) || !accountRefusedDrawing(code) && !keyRefused(code, []byte(err.Error())) && !keyLacksModel(code, err, c.model) && !arkAccountOut(c.p, code, []byte(err.Error())) {
+		if err == nil || ctx.Err() != nil || i+1 == len(cs) || mediaRefused(code, err) || !accountRefusedDrawing(code) && !keyRefused(code, []byte(err.Error())) && !keyLacksModel(code, err, out.refusalModel(c.p, c.model)) && !arkAccountOut(c.p, code, []byte(err.Error())) {
 			break
 		}
 	}

@@ -167,7 +167,7 @@ func (h *holdWriter) settleXAI() {
 		return
 	}
 	if !h.xai.refused() {
-		h.xai = xaiRefusal(h.p, h.code(), h.errBody(), h.model)
+		h.xai = xaiRefusal(h.p, h.code(), h.errBody(), h.refusalModel())
 	}
 	if h.xai.refused() && !h.refused {
 		h.failure, h.failMsg, h.refused = refusedStatus, h.xai.note(), true
@@ -180,20 +180,25 @@ func (h *holdWriter) settleXAI() {
 // (provider.TurnedAwayHint). An event's code goes no further than here (the
 // error it is told or booked as keeps the words), so the hint is what
 // reads as the account's from here on. told is msg for any other.
-func streamRefusal(p provider.Provider, code, msg string) (said xaiSaid, told string) {
+func streamRefusal(p provider.Provider, model, code, msg string) (said xaiSaid, told string) {
 	body, _ := json.Marshal(map[string]string{"code": code, "error": msg})
 	if hint := p.TurnedAwayHint(http.StatusForbidden, body); hint != "" {
 		return xaiSaid{}, msg + " — " + hint
 	}
-	return xaiRefusal(p, http.StatusForbidden, body), msg
+	return xaiRefusal(p, http.StatusForbidden, body, model), msg
 }
 
 // noteStreamRefusal is streamRefusal for the reply w is written through,
 // which keeps what xAI refused (holdWriter.xai). It gives the words to tell
 // on, and whether asking again changes nothing.
 func noteStreamRefusal(w http.ResponseWriter, p provider.Provider, code, msg string) (told string, final bool) {
-	said, told := streamRefusal(p, code, msg)
-	if h := holdOf(w); h != nil && said.refused() {
+	h := holdOf(w)
+	var model string
+	if h != nil {
+		model = h.refusalModel()
+	}
+	said, told := streamRefusal(p, model, code, msg)
+	if h != nil && said.refused() {
 		h.xai = said
 	}
 	return told, said.refused() || told != msg

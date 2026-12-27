@@ -277,7 +277,7 @@ func (s *Server) drawWorkBuddy(ctx context.Context, p provider.Provider, model s
 	body, _ := json.Marshal(req)
 	b, code, err := s.send(ctx, p, url, "application/json", body, true)
 	if err != nil {
-		return drawn{}, code, err
+		return drawn{wireModel: target}, code, err
 	}
 	// OpenAI's answer is WorkBuddy's data
 	var env struct {

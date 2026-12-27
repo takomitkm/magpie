@@ -53,9 +53,10 @@ const fallbackCooldown = time.Minute
 var groupBudget = 540 * time.Second
 
 type candidate struct {
-	p     provider.Provider
-	model string
-	rest  string // what rests after a failure: the provider, or one of its keys
+	p         provider.Provider
+	model     string
+	wireModel string // the model sent on this try, only for reading vendor refusals
+	rest      string // what rests after a failure: the provider, or one of its keys
 	// media, decides say what the request is when it isn't a chat: one for
 	// an image, a video, speech, a transcription, an embedding or a rerank,
 	// or a decision (weighRouted)
@@ -297,6 +298,15 @@ func keyCapHeld(p *provider.Provider, k provider.KeyAccount, model string, now t
 		out.window, out.own, out.pace = h.Window, true, true
 	}
 	return out
+}
+
+// refusalModel is the name the vendor was asked, not the key used to rest
+// or retire the model locally.
+func (c *candidate) refusalModel() string {
+	if c.decides {
+		return c.p.DecideModelSent(c.model)
+	}
+	return cmp.Or(c.wireModel, c.model)
 }
 
 // label names a candidate in a call's record: the provider, and the
@@ -2388,7 +2398,7 @@ func overloadedFailure(c *candidate, status int, header http.Header, body []byte
 	if c.model == "" || failureOf(c, status, body) != failOther {
 		return false
 	}
-	if modelRefused(status, body, c.model) || codeAssistModelMissing(c.p, status, body) || zcodeTrialBlocked(c, status, body) {
+	if modelRefused(status, body, c.refusalModel()) || codeAssistModelMissing(c.p, status, body) || zcodeTrialBlocked(c, status, body) {
 		return false
 	}
 	return vendorOverloaded(status, body)
@@ -2744,11 +2754,12 @@ var retiredWords = lazyre.New(`(?i)"ModelDeprecated"|model_deprecated|\bmodel_re
 // retiredMarkers name a retirement without naming a model.
 var retiredMarkers = lazyre.New(`(?i)"ModelDeprecated"|model_deprecated|\bmodel_retired\b`)
 
-// retiredGeneric is a retirement statement that names no model.
-var retiredGeneric = lazyre.New(`(?i)\bmodel\s+(has been|was|is now|is)\s+(deprecated|retired|discontinued|decommissioned|sunset)\b`)
+// retiredGeneric recognizes an unnamed statement among the matches from
+// retiredNamedWords, after its leading delimiter has been stripped.
+var retiredGeneric = lazyre.New(`(?i)^model\s+(has been|was|is now|is)\s+(deprecated|retired|discontinued|decommissioned|sunset)\b`)
 
 // retiredNamedWords captures the model named in a retirement statement.
-var retiredNamedWords = lazyre.New(`(?i)(^|[^A-Za-z0-9_./:@+-])(?:model\s+)?([A-Za-z0-9_][A-Za-z0-9_./:@+-]*)["']?\s+(?:has been|was|is now|is)\s+(?:deprecated|retired|discontinued|decommissioned|sunset)\b`)
+var retiredNamedWords = lazyre.New(`(?i)(^|[^A-Za-z0-9_./:@+-])(?:model\s+)?([A-Za-z0-9_][A-Za-z0-9_./:@+-]*)["'\x60]?\s+(?:has been|was|is now|is)\s+(?:deprecated|retired|discontinued|decommissioned|sunset)\b`)
 
 // openCodeNotIncluded captures OpenCode Go's model-specific plan refusal.
 var openCodeNotIncluded = lazyre.New(`(?i)\bmodel\s+(\S+)\s+(?:isn't|isn’t|is not) included in OpenCode\b`)
@@ -2792,18 +2803,28 @@ func modelRetired(status int, body []byte, model ...string) bool {
 		// no current model to compare: keep the generic patterns
 		return retiredWords.Match(body) || provider.OpenCodeNotIncluded(string(body))
 	}
-	if retiredGeneric.Match(body) {
-		return true
+	var named, generic bool
+	for _, match := range retiredNamedWords.FindAllSubmatch(body, -1) {
+		// The same pattern also captures "model" as the subject of an
+		// unnamed statement. Don't count that as a model ID.
+		if retiredGeneric.Match(match[0][len(match[1]):]) {
+			generic = true
+			continue
+		}
+		named = true
+		if strings.EqualFold(string(match[2]), m) {
+			return true
+		}
 	}
-	if named := retiredNamedWords.FindSubmatch(body); len(named) > 2 {
-		return strings.EqualFold(string(named[2]), m)
+	// A named retirement takes precedence over an unnamed statement or
+	// code. Neither is enough to retire a model only listed as a replacement.
+	if named {
+		return false
 	}
-	if named := openCodeNotIncluded.FindSubmatch(body); len(named) > 1 {
-		return strings.EqualFold(string(named[1]), m)
+	if match := openCodeNotIncluded.FindSubmatch(body); match != nil {
+		return strings.EqualFold(string(match[1]), m)
 	}
-	// A marker is generic only when the message doesn't name a different
-	// retired model.
-	return retiredMarkers.Match(body)
+	return generic || retiredMarkers.Match(body)
 }
 
 // retiredCode is a vendor's code for it, said of the model asked for.
@@ -3228,10 +3249,9 @@ func retryable(status int, body []byte, model ...string) bool {
 		// a 451, whatever its body says: the vendor won't serve this
 		// request's content, or not from here (legalRefused). Another
 		// member, another vendor or account, may (Winnie7572 on X: a
-		// group ended at its first member's bare 451, five ready ones unasked)
+		// group ended at its first member's 451, five ready ones unasked)
 		return true
 	case modelRetired(status, body, model...):
-
 		// another provider of the model may still serve it
 		return true
 	case status >= 400 && provider.EdgeBlocked(body):
@@ -4021,7 +4041,8 @@ type holdWriter struct {
 	// alive (heldAfter)
 	keepAfter time.Duration
 	w         http.ResponseWriter
-	model     string // the current candidate's model, for retirement words
+	model     string  // the listed model, when no wire name is known
+	wire      *wireAt // the current attempt's upstream model, for refusal words
 	hold      bool
 	header    http.Header
 	status    int
@@ -5373,6 +5394,14 @@ func (h *holdWriter) settleLegal() {
 	}
 }
 
+// refusalModel prefers the name the vendor saw when reading its error.
+func (h *holdWriter) refusalModel() string {
+	if h.wire != nil {
+		return cmp.Or(h.wire.model, h.wire.sentModel, h.model)
+	}
+	return h.model
+}
+
 // failed reports a held error another provider could answer instead:
 // not one at a status the user has go to the agent at once (PassCodes),
 // and one at a status they listed to retry (RetryCodes) that is no
@@ -5387,7 +5416,7 @@ func (h *holdWriter) failed() bool {
 	if h.refused {
 		return true
 	}
-	return h.code() >= 400 && (retryableOn(h.p, h.code(), h.errBody(), h.model) || h.modelState || wbModelState(h.p, h.code(), h.errBody()) || h.sessionRequired || h.listedOnly())
+	return h.code() >= 400 && (retryableOn(h.p, h.code(), h.errBody(), h.refusalModel()) || h.modelState || wbModelState(h.p, h.code(), h.errBody()) || h.sessionRequired || h.listedOnly())
 }
 
 // listedOnly says a held error is asked again only at the user's word:
@@ -5396,7 +5425,7 @@ func (h *holdWriter) failed() bool {
 // rests for it: it says nothing of the account.
 func (h *holdWriter) listedOnly() bool {
 	code, body := h.code(), h.errBody()
-	return code >= 400 && h.retryRules().listed(code) && !retryable(code, body, h.model) && userMayRetry(code, body)
+	return code >= 400 && h.retryRules().listed(code) && !retryable(code, body, h.refusalModel()) && userMayRetry(code, body)
 }
 
 // retryRules are h's provider's (rulesOf), read once a try.
@@ -7347,7 +7376,7 @@ func pinnedName(raw string) string {
 // it doesn't serve the account or key (modelRefused, codeAssistModelMissing):
 // what restAfterMarked rests for that model alone.
 func unservedTry(c *candidate, status int, body []byte) bool {
-	return failure(status, body) == failOther && (modelRefused(status, body, c.model) || codeAssistModelMissing(c.p, status, body))
+	return failure(status, body) == failOther && (modelRefused(status, body, c.refusalModel()) || codeAssistModelMissing(c.p, status, body))
 }
 
 // unlistedNext takes out of a plan's unlisted accounts (planned.unlisted,

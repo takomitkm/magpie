@@ -129,7 +129,7 @@ func (h *holdWriter) passOver(b []byte) {
 			// over as a refusal is, as it went to the next candidate
 			// while the reasoning was held (#4166). One that isn't
 			// retryable is the agent's, as before.
-			if !retryable(status, []byte(msg), h.model) {
+			if !retryable(status, []byte(msg), h.refusalModel()) {
 				o.spoke = true
 				break
 			}

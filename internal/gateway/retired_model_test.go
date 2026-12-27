@@ -18,8 +18,14 @@ func TestModelRetiredNamesCurrentModel(t *testing.T) {
 	}{
 		{"bare current model retired", 410, "muse-glimmer-1.5:free has been retired", model, true},
 		{"another model retired", 410, "gemini has been retired", model, false},
+		{"current model named after another retirement", 410, `Model "gemini" has been retired; Model "muse-glimmer-1.5:free" is deprecated.`, model, true},
 		{"model keyword current model deprecated", 400, "The model muse-glimmer-1.5:free is deprecated", model, true},
 		{"current model only as replacement", 410, "gemini has been retired. Use muse-glimmer-1.5:free instead", model, false},
+		{"multiple other models and current replacement", 410, `{"error":{"code":"model_retired","message":"gemini has been retired. exo-free was retired. Use muse-glimmer-1.5:free instead."}}`, model, false},
+		{"generic before another named retirement", 410, "The model has been retired. Model gemini has been retired.", model, false},
+		{"generic and marker after another named retirement", 410, `{"error":{"code":"model_retired","message":"Model gemini has been retired. The model has been retired. Use muse-glimmer-1.5:free instead."}}`, model, false},
+		{"generic and later current retirement", 410, "The model has been retired. gemini has been retired. muse-glimmer-1.5:free has been retired.", model, true},
+		{"qualified model named model is not generic", 410, "other/model has been retired", model, false},
 		{"unavailable is not retirement", 410, "muse-glimmer-1.5:free is unavailable", model, false},
 		{"unrelated 410", 410, "upstream request failed", model, false},
 		{"quota exclusion", 410, "muse-glimmer-1.5:free has been retired. quota exceeded", model, false},
@@ -38,6 +44,10 @@ func TestModelRetiredNamesCurrentModel(t *testing.T) {
 		{"status 500 not retirement", 500, "muse-glimmer-1.5:free has been retired", model, false},
 		{"zen 401 unchanged", 401, `{"type":"error","error":{"type":"ModelError","message":"Model glm-5-free is not supported"}}`, model, false},
 		{"zen 401 current model", 401, `{"type":"error","error":{"type":"ModelError","message":"Model muse-glimmer-1.5:free is not supported"}}`, model, true},
+		{"zen 401 unsupported format", 401, `{"type":"error","error":{"type":"ModelError","message":"Model glm-5-free is not supported for format anthropic"}}`, "glm-5-free", false},
+		{"zen 401 invalid key", 401, `{"type":"error","error":{"type":"AuthError","message":"Invalid API key."}}`, "glm-5-free", false},
+		{"OpenCode Go current model not included", 400, "Model hy4-flash-free isn't included in OpenCode Go.", "hy4-flash-free", true},
+		{"OpenCode Go other model not included", 400, "Model hy4-flash-free isn’t included in OpenCode Go.", model, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
