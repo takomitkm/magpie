@@ -6104,6 +6104,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// another account asked a native compaction it didn't seal:
 			// its refusal isn't passed on as it came (#7384)
 			checkpoint != nil && !c.sameVendor(checkpoint.Who, checkpoint.Model)))
+		hw.model = c.model
 		if tr != nil {
 			// the route the request is in, which its usage row and the
 			// Routing page have by id (remote_route.go)
@@ -7006,7 +7007,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		if hw.passing {
 			clientResponseID = call.Usage.ResponseID
 		}
-		if !held && !hw.passing && !hw.refused && modelRetired(hw.code(), hw.errBody()) {
+		if !held && !hw.passing && !hw.refused && modelRetired(hw.code(), hw.errBody(), c.model) {
 			// the vendor's list may still name it (OpenCode Zen's
 			// exo-free): it leaves the lists of this provider's models; a
 			// refusal is about the request, whatever it says (#3274)
@@ -8803,7 +8804,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				// refused one before any of it was said (#248): the account
 				// is at fault no more for it, and nobody rests
 				try.Fail = failRefused
-			} else if named := failedNamed(hw.header, namedStatus([]byte(call.Error))); named >= 400 && named < 500 && !retryable(named, []byte(call.Error)) {
+			} else if named := failedNamed(hw.header, namedStatus([]byte(call.Error))); named >= 400 && named < 500 && !retryable(named, []byte(call.Error), c.model) {
 				// the error frame named a status that is the request's
 				// fault, as it would be before the stream: Antigravity's
 				// 400 INVALID_ARGUMENT after its thinking (zRain on

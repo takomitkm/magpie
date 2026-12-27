@@ -1337,7 +1337,7 @@ func (s *Server) videosCreate(w http.ResponseWriter, r *http.Request) {
 		// doesn't serve the model, or its moderation turned the prompt or
 		// images away (mediaRefused, #11111); any other refusal of the
 		// request is the request's
-		if err == nil || ctx.Err() != nil || i+1 == len(tries) || !v.unfit && !retryableOn(v.p, code, []byte(err.Error())) && !mediaRefused(code, err) {
+		if err == nil || ctx.Err() != nil || i+1 == len(tries) || !v.unfit && !retryableOn(v.p, code, []byte(err.Error()), m.Model) && !mediaRefused(code, err) {
 			break
 		}
 		skipped = append(skipped, m.Provider.ID+"/"+m.Model+": "+err.Error())
@@ -1585,7 +1585,7 @@ func (s *Server) startVideo(ctx context.Context, r *http.Request, p provider.Pro
 		// a key answering 404 that it doesn't serve the model, or an Azure
 		// key that just rested suspended (#10844), hands it to the next
 		// (#1657), as a drawing does; the id names the key that started it
-		if len(keys) == 0 || ctx.Err() != nil || !(keyLacksModel(code, err) || minimax && minimaxLacksH3(b) || suspended) {
+		if len(keys) == 0 || ctx.Err() != nil || !(keyLacksModel(code, err, cand.model) || minimax && minimaxLacksH3(b) || suspended) {
 			break
 		}
 		cand, p, keys = keys[0], keys[0].p, keys[1:]

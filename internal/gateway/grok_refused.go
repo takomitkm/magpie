@@ -134,14 +134,14 @@ func (x xaiSaid) note() string {
 // say it is something else, from a Grok account (a key's permission-denied
 // is most often what the key may do). Zero for any other reply, and any
 // other vendor's.
-func xaiRefusal(p provider.Provider, status int, body []byte) xaiSaid {
+func xaiRefusal(p provider.Provider, status int, body []byte, model ...string) xaiSaid {
 	if status < 400 || !p.XAI() {
 		return xaiSaid{}
 	}
 	w := wordsOf(body)
 	content := xaiContent.Match(w)
 	if !content && (p.Account == nil || !xaiNoPermission.Match(w) || saysElse(w) ||
-		modelRefused(status, body) || failureOf(&candidate{p: p}, status, body) != failOther) {
+		modelRefused(status, body, model...) || failureOf(&candidate{p: p}, status, body) != failOther) {
 		return xaiSaid{}
 	}
 	said := xaiSaid{content: content, code: "permission-denied"}
@@ -167,7 +167,7 @@ func (h *holdWriter) settleXAI() {
 		return
 	}
 	if !h.xai.refused() {
-		h.xai = xaiRefusal(h.p, h.code(), h.errBody())
+		h.xai = xaiRefusal(h.p, h.code(), h.errBody(), h.model)
 	}
 	if h.xai.refused() && !h.refused {
 		h.failure, h.failMsg, h.refused = refusedStatus, h.xai.note(), true

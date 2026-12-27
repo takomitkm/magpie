@@ -143,7 +143,7 @@ type forbidden struct {
 // Such a 403 may be the key's or the request's.
 func plainForbidden(c *candidate, status int, body []byte) bool {
 	return status == http.StatusForbidden && failureOf(c, status, body) == failOther &&
-		!vendorOverloaded(status, body) && !modelRefused(status, body) && !codeAssistModelMissing(c.p, status, body)
+		!vendorOverloaded(status, body) && !modelRefused(status, body, c.model) && !codeAssistModelMissing(c.p, status, body)
 }
 
 // plainUnavailable says a reply is a 500, 502 or 503 that says nothing
@@ -167,7 +167,7 @@ func plainUnavailable(c *candidate, status int, body []byte) bool {
 	}
 	_, refused := policyRefusal(body)
 	return failureOf(c, status, body) == failOther && !vendorOverloaded(status, body) &&
-		!modelRefused(status, body) && !codexReset(status, body) && !protectionRefused(status, body) && !refused &&
+		!modelRefused(status, body, c.model) && !codexReset(status, body) && !protectionRefused(status, body) && !refused &&
 		!bodyHas(body, didNotStream) && !unansweredWords.Match(body) && refusalWords(status, body) != ""
 }
 
@@ -2627,7 +2627,7 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// 400, 403 (Factory's content_policy_rejected), 422 (NVIDIA NIM's
 		// content safety screening), 451, or a 502 wrapping Anthropic's
 		// safeguards refusal (#10216): read from the vendor's error object
-		if _, ok := policyRefusal(body); ok || xaiRefusal(c.p, status, body).content {
+		if _, ok := policyRefusal(body); ok || xaiRefusal(c.p, status, body, c.model).content {
 			// the safety filter refused the request's content (#3274:
 			// Codex's 400 cyber_policy), read from the vendor's error
 			// object, never from words a body may echo of the request:
@@ -2656,8 +2656,9 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	// (#1235): the key's other models are still served. So does a ZCode
 	// trial entry zcode.z.ai's firewall blocked (zcodeTrialBlocked): the
 	// account's GLM Coding Plan goes to another host
-	modelUnserved := why == failOther && (modelRefused(status, body) || codeAssistModelMissing(c.p, status, body))
-	unserved := modelUnserved || why == failOther && zcodeTrialBlocked(&c, status, body)
+		modelUnserved := why == failOther && (modelRefused(status, body, c.model) || codeAssistModelMissing(c.p, status, body))
+		unserved := modelUnserved || why == failOther && zcodeTrialBlocked(&c, status, body)
+
 	// the vendor too busy for the request: the model's moment, not the
 	// account's fault (vendorOverloaded)
 	overloaded := why == failOther && !unserved && c.model != "" && vendorOverloaded(status, body)
