@@ -6104,6 +6104,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// another account asked a native compaction it didn't seal:
 			// its refusal isn't passed on as it came (#7384)
 			checkpoint != nil && !c.sameVendor(checkpoint.Who, checkpoint.Model)))
+		hw.model = c.model
 		if tr != nil {
 			// the route the request is in, which its usage row and the
 			// Routing page have by id (remote_route.go)
@@ -6554,6 +6555,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		var queued int64        // ms it waited for a slot of its key's or account's
 		var laneErr error       // turned away by its key's or account's queue
 		at := &wireAt{}         // the level a translated request was built at
+		hw.wire = at
 		// the models Copilot's Auto picked for it, where from, and which
 		// were refused (#256)
 		autoPicked := func() []provider.AutoPick { return nil }
@@ -6988,6 +6990,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			logged()
 			break
 		}
+		c.wireModel = hw.refusalModel()
 		hw.settle()
 		if hw.code() > 0 && hw.code() < 400 && !hw.refused {
 			heardReasoning(r, agent, call.Kind, from, &c, call.To, call.Usage, hw.saidHeader(reasoningIncludedHeader))
@@ -7006,7 +7009,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		if hw.passing {
 			clientResponseID = call.Usage.ResponseID
 		}
-		if !held && !hw.passing && !hw.refused && modelRetired(hw.code(), hw.errBody()) {
+		if !held && !hw.passing && !hw.refused && modelRetired(hw.code(), hw.errBody(), hw.refusalModel()) {
 			// the vendor's list may still name it (OpenCode Zen's
 			// exo-free): it leaves the lists of this provider's models; a
 			// refusal is about the request, whatever it says (#3274)
@@ -8763,7 +8766,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			xaiRefused := hw.xai
 			if !xaiRefused.refused() {
 				// a stream relayed as it came: its code is beside its words
-				xaiRefused, call.Error = streamRefusal(c.p, call.Usage.ErrType, call.Error)
+				xaiRefused, call.Error = streamRefusal(c.p, hw.refusalModel(), call.Usage.ErrType, call.Error)
 			}
 			try.Fail = failureOf(&c, failedNamed(hw.header, call.Status), []byte(call.Error))
 			// a compaction a rule sent to a model of its own isn't a turn of
@@ -8803,7 +8806,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				// refused one before any of it was said (#248): the account
 				// is at fault no more for it, and nobody rests
 				try.Fail = failRefused
-			} else if named := failedNamed(hw.header, namedStatus([]byte(call.Error))); named >= 400 && named < 500 && !retryable(named, []byte(call.Error)) {
+			} else if named := failedNamed(hw.header, namedStatus([]byte(call.Error))); named >= 400 && named < 500 && !retryable(named, []byte(call.Error), hw.refusalModel()) {
 				// the error frame named a status that is the request's
 				// fault, as it would be before the stream: Antigravity's
 				// 400 INVALID_ARGUMENT after its thinking (zRain on
@@ -10462,6 +10465,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	// a relay's effort family goes as the id of the effort asked
 	// (effort_variants.go); any other model as magpie knows it
 	upstream := provider.UpstreamNameAsIn(wiresOf(r.Context()), p.ID, model, sentIDFor(r.Context(), p, model, sentEffortIf(p, model, proto, body)))
+	noteSentModel(r.Context(), upstream)
 	// the other models the request names, for a key held to some, and for
 	// those the user turned off (key_model_fields.go)
 	body = heldBody(r, p, proto, upstream, body)
@@ -13020,6 +13024,7 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 		// the name it goes out as, for ${modelProvider} and ${modelName}
 		// in the user's headers (modelparts.go)
 		fctx = provider.WithSentName(fctx, p.ID, wire)
+		noteSentModel(fctx, wire)
 		res, err := s.forward(fctx, p, to, model, path, p.Prepare(body), in)
 		if err != nil || res.StatusCode < 400 {
 			if dropped && err == nil {

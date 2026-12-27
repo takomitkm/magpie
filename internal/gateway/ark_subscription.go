@@ -79,6 +79,6 @@ func arkKey(p provider.Provider) bool {
 // retryableOn is retryable, with the refusals only p's vendor's words
 // make one another member may answer: Ark's account refusals
 // (arkAccountOut).
-func retryableOn(p provider.Provider, status int, body []byte) bool {
-	return retryable(status, body) || arkAccountOut(p, status, body)
+func retryableOn(p provider.Provider, status int, body []byte, model ...string) bool {
+	return retryable(status, body, model...) || arkAccountOut(p, status, body)
 }

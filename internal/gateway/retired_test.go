@@ -97,6 +97,28 @@ func TestRetiredModelLeavesTheLists(t *testing.T) {
 	}
 }
 
+func TestRetiredWireNameFallsOver(t *testing.T) {
+	fresh(t)
+	serveOn(t, "relay", "k", []string{"local-exo"}, &zen{})
+	serveOn(t, "b", "kb", []string{"local-exo"}, &keyed{})
+	if err := provider.SetUpstreamName("relay/local-exo", "exo-free"); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SaveGroup(provider.Group{
+		Name: "Exo", Members: []string{"relay/local-exo", "b/local-exo"}, Routing: provider.Ordered,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := New()
+	code, body := postAs(t, s, "", `{"model":"group/exo","messages":[{"role":"user","content":"hi"}]}`)
+	if code != http.StatusOK || !strings.Contains(body, "from kb") {
+		t.Fatalf("the group's next member wasn't asked: %d %s", code, body)
+	}
+	if !provider.Retired("relay", "local-exo") || provider.Retired("relay", "exo-free") || provider.Retired("b", "local-exo") {
+		t.Fatal("retirement must be saved under the attempted provider and listed model")
+	}
+}
+
 func TestRetiredMemberFallsOver(t *testing.T) {
 	fresh(t)
 	z := &zen{}

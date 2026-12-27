@@ -35,6 +35,8 @@ type wireAt struct {
 	// model: the model id the plugin the try went to said it sent its
 	// vendor (noteWireModel)
 	model string
+	// sentModel: the model id magpie sent, before a plugin's own rewrite.
+	sentModel string
 	// gemini: the try asks a Gemini model, whose builder says the level in
 	// its own fields, read from the body as it goes out (noteWireLevel)
 	gemini bool
@@ -45,6 +47,13 @@ type wireAtKey struct{}
 // withWireAt is ctx carrying w, which forwardTranslated fills.
 func withWireAt(ctx context.Context, w *wireAt) context.Context {
 	return context.WithValue(ctx, wireAtKey{}, w)
+}
+
+// noteSentModel keeps the model the request names for retirement errors.
+func noteSentModel(ctx context.Context, model string) {
+	if w, _ := ctx.Value(wireAtKey{}).(*wireAt); w != nil {
+		w.sentModel = model
+	}
 }
 
 // noteWireEffort leaves, where the request's context has a place for it,

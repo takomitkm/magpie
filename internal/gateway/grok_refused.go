@@ -134,14 +134,14 @@ func (x xaiSaid) note() string {
 // say it is something else, from a Grok account (a key's permission-denied
 // is most often what the key may do). Zero for any other reply, and any
 // other vendor's.
-func xaiRefusal(p provider.Provider, status int, body []byte) xaiSaid {
+func xaiRefusal(p provider.Provider, status int, body []byte, model ...string) xaiSaid {
 	if status < 400 || !p.XAI() {
 		return xaiSaid{}
 	}
 	w := wordsOf(body)
 	content := xaiContent.Match(w)
 	if !content && (p.Account == nil || !xaiNoPermission.Match(w) || saysElse(w) ||
-		modelRefused(status, body) || failureOf(&candidate{p: p}, status, body) != failOther) {
+		modelRefused(status, body, model...) || failureOf(&candidate{p: p}, status, body) != failOther) {
 		return xaiSaid{}
 	}
 	said := xaiSaid{content: content, code: "permission-denied"}
@@ -167,7 +167,7 @@ func (h *holdWriter) settleXAI() {
 		return
 	}
 	if !h.xai.refused() {
-		h.xai = xaiRefusal(h.p, h.code(), h.errBody())
+		h.xai = xaiRefusal(h.p, h.code(), h.errBody(), h.refusalModel())
 	}
 	if h.xai.refused() && !h.refused {
 		h.failure, h.failMsg, h.refused = refusedStatus, h.xai.note(), true
@@ -180,20 +180,25 @@ func (h *holdWriter) settleXAI() {
 // (provider.TurnedAwayHint). An event's code goes no further than here (the
 // error it is told or booked as keeps the words), so the hint is what
 // reads as the account's from here on. told is msg for any other.
-func streamRefusal(p provider.Provider, code, msg string) (said xaiSaid, told string) {
+func streamRefusal(p provider.Provider, model, code, msg string) (said xaiSaid, told string) {
 	body, _ := json.Marshal(map[string]string{"code": code, "error": msg})
 	if hint := p.TurnedAwayHint(http.StatusForbidden, body); hint != "" {
 		return xaiSaid{}, msg + " — " + hint
 	}
-	return xaiRefusal(p, http.StatusForbidden, body), msg
+	return xaiRefusal(p, http.StatusForbidden, body, model), msg
 }
 
 // noteStreamRefusal is streamRefusal for the reply w is written through,
 // which keeps what xAI refused (holdWriter.xai). It gives the words to tell
 // on, and whether asking again changes nothing.
 func noteStreamRefusal(w http.ResponseWriter, p provider.Provider, code, msg string) (told string, final bool) {
-	said, told := streamRefusal(p, code, msg)
-	if h := holdOf(w); h != nil && said.refused() {
+	h := holdOf(w)
+	var model string
+	if h != nil {
+		model = h.refusalModel()
+	}
+	said, told := streamRefusal(p, model, code, msg)
+	if h != nil && said.refused() {
 		h.xai = said
 	}
 	return told, said.refused() || told != msg

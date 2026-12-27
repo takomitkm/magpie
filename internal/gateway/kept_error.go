@@ -78,7 +78,7 @@ func writeVendorErrorFrom(w http.ResponseWriter, proto, upstream provider.Protoc
 		// ("session_id_required", #10934) when rewriting the error envelope
 		h.sessionRequired = h.sessionRequired || sessionIDRequired(res.StatusCode, body)
 		// nor does it keep xAI's code, which its error is read by
-		if said := xaiRefusal(p, res.StatusCode, body); said.refused() {
+		if said := xaiRefusal(p, res.StatusCode, body, h.refusalModel()); said.refused() {
 			h.xai = said
 		}
 	} else {
