@@ -2751,7 +2751,9 @@ func codeAssistModelMissing(p provider.Provider, status int, body []byte) bool {
 // deprecated".
 var retiredWords = lazyre.New(`(?i)"ModelDeprecated"|model_deprecated|\bmodel_retired\b|model.{0,80}(has been|was|is now|is) (deprecated|retired|discontinued|decommissioned|sunset)`)
 
-// retiredMarkers name a retirement without naming a model.
+// retiredMarkers name a retirement without naming a model: the vendor's
+// own code for it ("model_retired", "model_deprecated", "ModelDeprecated"),
+// which is about the model the request was made for.
 var retiredMarkers = lazyre.New(`(?i)"ModelDeprecated"|model_deprecated|\bmodel_retired\b`)
 
 // retiredGeneric recognizes an unnamed statement among the matches from
@@ -2761,8 +2763,16 @@ var retiredGeneric = lazyre.New(`(?i)^model\s+(has been|was|is now|is)\s+(deprec
 // retiredNamedWords captures the model named in a retirement statement.
 var retiredNamedWords = lazyre.New(`(?i)(^|[^A-Za-z0-9_./:@+-])(?:model\s+)?([A-Za-z0-9_][A-Za-z0-9_./:@+-]*)["'\x60]?\s+(?:has been|was|is now|is)\s+(?:deprecated|retired|discontinued|decommissioned|sunset)\b`)
 
-// openCodeNotIncluded captures OpenCode Go's model-specific plan refusal.
+// openCodeNotIncluded captures OpenCode Go's model-specific plan refusal:
+// the model it names, as the vendor wrote it (provider.OpenCodeNotIncluded
+// reads the same words, without the model).
 var openCodeNotIncluded = lazyre.New(`(?i)\bmodel\s+(\S+)\s+(?:isn't|isn’t|is not) included in OpenCode\b`)
+
+// openCodeModel is the model an OpenCode Go refusal names, without the
+// quotes a body may put around it ("hy4-flash-free", `hy4-flash-free`).
+func openCodeModel(name string) string {
+	return strings.Trim(name, "\"'`")
+}
 
 // modelRetired says the vendor turned the request away because the model
 // is retired there: it leaves that provider's place in the lists
@@ -2803,6 +2813,10 @@ func modelRetired(status int, body []byte, model ...string) bool {
 		// no current model to compare: keep the generic patterns
 		return retiredWords.Match(body) || provider.OpenCodeNotIncluded(string(body))
 	}
+	// A claim names the model it is about, and every claim in the body is
+	// read. OpenCode Go's plan refusal is one: the model it names is the one
+	// its plan does not serve, as surely as a retirement statement names the
+	// model it retires (a name in quotes is the model without them).
 	var named, generic bool
 	for _, match := range retiredNamedWords.FindAllSubmatch(body, -1) {
 		// The same pattern also captures "model" as the subject of an
@@ -2816,14 +2830,23 @@ func modelRetired(status int, body []byte, model ...string) bool {
 			return true
 		}
 	}
-	// A named retirement takes precedence over an unnamed statement or
+	for _, match := range openCodeNotIncluded.FindAllSubmatch(body, -1) {
+		named = true
+		if strings.EqualFold(openCodeModel(string(match[1])), m) {
+			return true
+		}
+	}
+	// A claim naming a model takes precedence over an unnamed statement or
 	// code. Neither is enough to retire a model only listed as a replacement.
 	if named {
 		return false
 	}
-	if match := openCodeNotIncluded.FindSubmatch(body); match != nil {
-		return strings.EqualFold(string(match[1]), m)
-	}
+	// Nothing named a model: an unnamed statement ("The model has been
+	// retired") or the vendor's own code ("model_retired", "ModelDeprecated")
+	// is about the model the request was made for. Words like "gone" or
+	// "unavailable" are not retirement statements ("unavailable" is a plan's
+	// word: the model is asked elsewhere), so they neither retire a model nor
+	// keep the code from retiring the one asked for.
 	return generic || retiredMarkers.Match(body)
 }
 
