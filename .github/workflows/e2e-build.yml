@@ -1,20 +1,15 @@
 name: E2E build (offline git update)
 
 # One-off: cross-compile the Windows CLI for two commits (the buggy
-# baseline and the fix) so they can be run end-to-end. Dispatch with the
-# two SHAs. Nothing here is a release; it uploads two artifacts only.
+# baseline and the fix) so they can be run end-to-end. The two SHAs are
+# pinned here: e4eb483f2 is the buggy parent of the fix, 22559795d is the
+# fix commit on fix/offline-git-update. Nothing here is a release; it
+# uploads two artifacts only.
 
 on:
-  workflow_dispatch:
-    inputs:
-      base_sha:
-        description: 'Buggy baseline commit to build'
-        required: true
-        type: string
-      fix_sha:
-        description: 'Fixed commit to build'
-        required: true
-        type: string
+  push:
+    branches:
+      - 'ci/offline-e2e-build'
 
 permissions:
   contents: read
@@ -27,9 +22,9 @@ jobs:
       matrix:
         include:
           - which: baseline
-            sha: ${{ github.event.inputs.base_sha }}
+            sha: e4eb483f20ccc483f902f73b3fd1fa28d1616ff2
           - which: fixed
-            sha: ${{ github.event.inputs.fix_sha }}
+            sha: 22559795d8278826ab479dfc61697b535a29ced4
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
