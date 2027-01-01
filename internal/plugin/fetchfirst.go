@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/update"
@@ -53,6 +54,12 @@ type wanted struct {
 	// version is the one fetched, or commit for a git plugin; both ""
 	// when whatever the cache has will do
 	version, commit string
+	// lockEntry is the line bun.lock wrote for a fetched git plugin:
+	// "<name>": ["<name>@<repo>#<commit>", <meta>, "<tag>", "<integrity>"]
+	// Bun's offline install needs plugins/bun.lock to name the commit the
+	// fetch put in the cache; a branch spec in package.json is resolved
+	// from the network, even with --offline.
+	lockEntry string
 	// only is why nothing was fetched: the cache is all there is then,
 	// and Bun isn't run online with installMu held to hear it again
 	only error
@@ -83,15 +90,174 @@ func fromCache(ctx context.Context, bun string, args ...string) (ok bool, err er
 	if w == nil {
 		return false, nil
 	}
+	finish := w.pinFetchedCommit(args)
 	out, rerr := bunCommand(ctx, bun, Dir(), slices.Insert(slices.Clone(args), 2, "--offline")...).CombinedOutput()
 	if rerr == nil && w.in() {
+		if finish != nil {
+			finish(true)
+		}
 		return true, nil
+	}
+	if finish != nil {
+		finish(false)
 	}
 	if w.only != nil {
 		return false, w.only
 	}
 	log.Printf("plugins: %s: not put in from Bun's cache, so asked for again: %v: %s", w.name, rerr, bunSaid(string(out), 3))
 	return false, nil
+}
+
+// pinFetchedCommit, for a bun update --offline of a git plugin, writes
+// plugins/package.json and plugins/bun.lock naming the commit fetchAlone put
+// in Bun's cache, and returns a function to call after the run: with true
+// the unpinned dependency literals go back (package.json and the lock's
+// workspaces section), the lock's packages entry staying at the fetched
+// commit; with false both files go back as they were. nil is returned when
+// there is nothing to pin: not an update, a non-git fetch, a spec already at
+// a commit, or no bun.lock entry read from the fetch.
+//
+// Why: Bun 1.5.0's --offline update of a git dependency re-resolves the
+// branch from the network even with the commit already in its cache and in
+// bun.lock, and fails with "is not in the cache" — so every git update
+// fetched the commit twice, once into the cache by the fetch and once
+// online by the command that couldn't use it (92 of the 99 cache misses in
+// the field log). An --offline update of a spec pinned to a commit installs
+// from the cache, and --offline add of a plugin whose fetch already filled
+// the cache does too, which is why only the update fell back. Pinning the
+// two files for the run is what lets the fetch's cache be used; putting the
+// branch literal back after it is what keeps the next update re-resolving
+// the branch. installMu held.
+func (w *wanted) pinFetchedCommit(args []string) func(ok bool) {
+	if len(args) < 1 || args[0] != "update" {
+		return nil
+	}
+	if w.commit == "" || w.lockEntry == "" || w.name == "" {
+		return nil
+	}
+	// The resolution in the entry is "<name>@<repo>#<commit>".
+	var repo string
+	switch {
+	case strings.Contains(w.lockEntry, "@github:"):
+		repo = "github:" + strings.SplitN(w.lockEntry, "@github:", 2)[1]
+	case strings.Contains(w.lockEntry, "@git+"):
+		repo = "git+" + strings.SplitN(w.lockEntry, "@git+", 2)[1]
+	case strings.Contains(w.lockEntry, "@https://github.com/"):
+		repo = "https://github.com/" + strings.SplitN(w.lockEntry, "@https://github.com/", 2)[1]
+	}
+	if repo == "" {
+		return nil
+	}
+	if c := strings.Index(repo, "#"); c >= 0 {
+		repo = repo[:c]
+	}
+	if r := strings.Index(repo, `"`); r >= 0 {
+		repo = repo[:r]
+	}
+	pinned := repo + "#" + w.commit
+	pjPath := filepath.Join(Dir(), "package.json")
+	lockPath := filepath.Join(Dir(), "bun.lock")
+	oldPJ, errPJ := os.ReadFile(pjPath)
+	oldLock, errLock := os.ReadFile(lockPath)
+	if errPJ != nil || errLock != nil {
+		return nil
+	}
+	var pj map[string]json.RawMessage
+	if json.Unmarshal(oldPJ, &pj) != nil {
+		return nil
+	}
+	var deps map[string]string
+	if raw := pj["dependencies"]; raw != nil {
+		if json.Unmarshal(raw, &deps) != nil {
+			return nil
+		}
+	}
+	// The literal the files keep afterwards: the spec plugins/ holds now.
+	literal := deps[w.name]
+	if literal == "" || !IsGit(literal) || GitPin(literal) != "" {
+		// not a dependency (an update names one), an npm spec, or already
+		// fixed at a commit: nothing to retie
+		return nil
+	}
+	// Write package.json: the dependency pinned for the run.
+	deps[w.name] = pinned
+	raw, err := json.Marshal(deps)
+	if err != nil {
+		return nil
+	}
+	pj["dependencies"] = raw
+	b, err := json.MarshalIndent(pj, "", "  ")
+	if err != nil {
+		return nil
+	}
+	if err := edit.WriteAtomic(pjPath, append(b, '\n')); err != nil {
+		return nil
+	}
+	// Write bun.lock: the workspaces literal pinned, the packages entry the
+	// fetch's own.
+	lock := string(oldLock)
+	ws, packages, ok := strings.Cut(lock, `"packages"`)
+	if !ok {
+		_ = edit.WriteAtomic(pjPath, oldPJ)
+		return nil
+	}
+	ws = strings.Replace(ws, `"`+w.name+`": "`+literal+`"`, `"`+w.name+`": "`+pinned+`"`, 1)
+	// an update's dependency is in plugins/bun.lock already: its entry is
+	// put at the fetched commit, so the run installs that and not the branch
+	entry := fetchedEntry(w.name, packages)
+	if entry == "" {
+		_ = edit.WriteAtomic(pjPath, oldPJ)
+		return nil
+	}
+	packages = strings.Replace(packages, entry, w.lockEntry, 1)
+	if err := edit.WriteAtomic(lockPath, []byte(ws+`"packages"`+packages)); err != nil {
+		_ = edit.WriteAtomic(pjPath, oldPJ)
+		return nil
+	}
+	return func(success bool) {
+		if !success {
+			_ = edit.WriteAtomic(pjPath, oldPJ)
+			_ = edit.WriteAtomic(lockPath, oldLock)
+			return
+		}
+		// Put the unpinned literals back; the lock's packages entry stays
+		// at the fetched commit, as an install leaves it.
+		if cur, err := os.ReadFile(pjPath); err == nil {
+			var m map[string]json.RawMessage
+			var d map[string]string
+			if json.Unmarshal(cur, &m) == nil && m["dependencies"] != nil && json.Unmarshal(m["dependencies"], &d) == nil {
+				d[w.name] = literal
+				if raw, err := json.Marshal(d); err == nil {
+					m["dependencies"] = raw
+					if b, err := json.MarshalIndent(m, "", "  "); err == nil {
+						_ = edit.WriteAtomic(pjPath, append(b, '\n'))
+					}
+				}
+			}
+		}
+		if cur, err := os.ReadFile(lockPath); err == nil {
+			s := string(cur)
+			head, tail, ok := strings.Cut(s, `"packages"`)
+			if ok {
+				head = strings.Replace(head, `"`+w.name+`": "`+pinned+`"`, `"`+w.name+`": "`+literal+`"`, 1)
+				_ = edit.WriteAtomic(lockPath, []byte(head+`"packages"`+tail))
+			}
+		}
+	}
+}
+
+// fetchedEntry finds the "<name>": [...] line in a bun.lock packages map.
+func fetchedEntry(name, packages string) string {
+	prefix := `"` + name + `": [`
+	start := strings.Index(packages, prefix)
+	if start < 0 {
+		return ""
+	}
+	end := strings.Index(packages[start:], "]")
+	if end < 0 {
+		return ""
+	}
+	return packages[start : start+end+1]
 }
 
 // in is whether plugins/ has what was wanted.
@@ -359,6 +525,9 @@ func fetchAlone(ctx context.Context, bun, what string, t *distTarball) (*wanted,
 	at := filepath.Join(dir, "node_modules", filepath.FromSlash(w.name))
 	if IsGit(what) {
 		w.commit = tagCommit(at)
+		if w.commit != "" {
+			w.lockEntry = fetchedEntry(w.name, fetchLockPackages(dir))
+		}
 	} else {
 		w.version, _ = versionAt(at)
 	}
@@ -366,6 +535,18 @@ func fetchAlone(ctx context.Context, bun, what string, t *distTarball) (*wanted,
 		return &wanted{pkg: w.pkg}, nil
 	}
 	return w, nil
+}
+
+// fetchLockPackages reads the "packages" section of the bun.lock bun wrote
+// in a fetch folder, so the offline install in plugins/ can name the exact
+// commit and integrity the fetch put in Bun's cache.
+func fetchLockPackages(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, "bun.lock"))
+	if err != nil {
+		return ""
+	}
+	_, packages, _ := strings.Cut(string(b), `"packages"`)
+	return packages
 }
 
 // fetchDir makes the folder of a fetch: plugins/'s own settings for Bun,

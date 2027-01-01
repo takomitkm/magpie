@@ -141,6 +141,26 @@ func fakeBun(args []string) error {
 				return nil // as bun: the lock's commit stays
 			}
 		}
+		// as Bun 1.5.0: an --offline add of a git spec whose literal names a
+		// branch resolves it from the network and fails, whether it is a
+		// dependency already or one being added; a literal pinned to a
+		// commit (package.json and bun.lock, as the offline install pins
+		// them) is put in from the cache.
+		if offline && os.Getenv("MAGPIE_FAKE_BUN_OFFLINE_GIT") == "1" && IsGit(spec) && GitPin(spec) == "" {
+			pinned := false
+			for _, s := range deps {
+				if sameSpec(s, spec) && GitPin(s) != "" {
+					pinned = true
+					break
+				}
+			}
+			if !pinned {
+				fmt.Println("bun add v1.5.0 (fake)")
+				fmt.Printf("error: --offline: %q is not in the cache\n", spec)
+				fmt.Printf("error: %s failed to resolve\n", spec)
+				return errors.New("exit 1")
+			}
+		}
 		// what was had online before, as Bun's cache holds it; Bun 1.5.0's
 		// words for what it hasn't
 		if npm := !IsPath(spec) && !IsGit(spec); npm && offline {
@@ -249,6 +269,24 @@ func fakeBun(args []string) error {
 		if os.Getenv("MAGPIE_FAKE_BUN_STUCK") == "1" {
 			return nil // as bun whose cache's clone of the repository is stale: the lock's commit stays (#2954)
 		}
+		// as Bun 1.5.0: an --offline update of a git dependency whose spec
+		// names a branch resolves the branch from the network and fails
+		// when it may not be touched; one whose literal is pinned to a
+		// commit (package.json and bun.lock, as the offline install pins
+		// them) is put in from the cache.
+		if offline && os.Getenv("MAGPIE_FAKE_BUN_OFFLINE_GIT") == "1" {
+			for _, n := range args[2:] {
+				if deps[n] == "" {
+					return fmt.Errorf("no dependency %s", n)
+				}
+				if GitPin(deps[n]) == "" {
+					fmt.Println("bun update v1.5.0 (fake)")
+					fmt.Printf("error: --offline: %q is not in the cache\n", n)
+					fmt.Printf("error: %s@%s failed to resolve\n", n, deps[n])
+					return errors.New("exit 1")
+				}
+			}
+		}
 		for _, n := range args[2:] {
 			if deps[n] == "" {
 				return fmt.Errorf("no dependency %s", n)
@@ -280,6 +318,11 @@ func fakeBun(args []string) error {
 	if err := os.WriteFile("fake.lock", b, 0o644); err != nil {
 		return err
 	}
+	// as Bun does: bun.lock records the git spec's resolved commit and
+	// integrity, which fetchAlone reads to pin the offline install
+	if err := fakeBunLock(deps, lock); err != nil {
+		return err
+	}
 	if failSays != "" {
 		fmt.Print(failSays)
 		return errors.New("exit 1")
@@ -298,6 +341,27 @@ func fakeBun(args []string) error {
 		return errors.New("exit 1")
 	}
 	return nil
+}
+
+// fakeBunLock writes the bun.lock a fetch of git specs leaves in its folder:
+// each dependency with the commit fakeFetch resolved, Bun's tag, and an
+// integrity string. fetchAlone reads this to pin the offline install.
+func fakeBunLock(deps, lock map[string]string) error {
+	var ws, pkgs strings.Builder
+	for name, spec := range deps {
+		commit := lock[name]
+		if commit == "" || !IsGit(spec) {
+			continue
+		}
+		repo, _, _ := strings.Cut(spec, "#")
+		resolved := repo + "#" + commit
+		tag := strings.ReplaceAll(strings.TrimPrefix(strings.TrimPrefix(repo, "github:"), "https://github.com/"), "/", "-") + "-" + commit[:7]
+		fmt.Fprintf(&ws, "        %q: %q,\n", name, spec)
+		fmt.Fprintf(&pkgs, "    %q: [%q, {}, %q, \"sha512-fake\"],\n", name, name+"@"+resolved, tag)
+	}
+	head := "{\n  \"lockfileVersion\": 2,\n  \"configVersion\": 1,\n  \"workspaces\": {\n    \"\": {\n      \"name\": \"fetch\",\n      \"dependencies\": {\n"
+	mid := "      },\n    },\n  },\n  \"packages\": {\n"
+	return os.WriteFile("bun.lock", []byte(head+ws.String()+mid+pkgs.String()+"  }\n}\n"), 0o644)
 }
 
 // fakeCache is the version of each npm spec the fake bun had online.
@@ -444,9 +508,22 @@ func fakeFetch(spec string) (name, commit string, err error) {
 	defer os.RemoveAll(tmp)
 	clone := []string{"clone", "-q"}
 	if ref != "" {
-		clone = append(clone, "--branch", ref)
-	}
-	if out, err := exec.Command("git", append(clone, url, tmp)...).CombinedOutput(); err != nil {
+		if hexSHA.MatchString(strings.ToLower(ref)) {
+			// a commit: clone the default branch and check it out
+			clone = append(clone, url, tmp)
+			if out, err := exec.Command("git", clone...).CombinedOutput(); err != nil {
+				return "", "", fmt.Errorf("git clone %s: %v: %s", url, err, out)
+			}
+			if out, err := exec.Command("git", "-C", tmp, "checkout", "-q", ref).CombinedOutput(); err != nil {
+				return "", "", fmt.Errorf("git checkout %s: %v: %s", ref, err, out)
+			}
+		} else {
+			clone = append(clone, "--branch", ref, url, tmp)
+			if out, err := exec.Command("git", clone...).CombinedOutput(); err != nil {
+				return "", "", fmt.Errorf("git clone %s: %v: %s", url, err, out)
+			}
+		}
+	} else if out, err := exec.Command("git", append(clone, url, tmp)...).CombinedOutput(); err != nil {
 		return "", "", fmt.Errorf("git clone %s: %v: %s", url, err, out)
 	}
 	out, err := exec.Command("git", "-C", tmp, "rev-parse", "HEAD").Output()

@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,6 +120,121 @@ func TestGitUpdateSaysWhenItDidnt(t *testing.T) {
 	}
 	if err := Update(ctx); err == nil {
 		t.Fatal("the update said it is done, though the plugin is still at the commit it was at")
+	}
+}
+
+// An --offline update of a git plugin is put in from the fetch the install
+// made: Bun 1.5.0 resolves a branch literal of package.json from the
+// network even with --offline, so a run without the commit pinned in
+// plugins/package.json and plugins/bun.lock said "is not in the cache" and
+// every update was made online again, holding installMu. The pinning is
+// what the fetchFirst's wanted is for: the update installs the commit the
+// fetch put in the cache, and the branch literal goes back after it. The
+// fake bun stands in for Bun 1.5.0's offline refusal
+// ($MAGPIE_FAKE_BUN_OFFLINE_GIT).
+func TestGitUpdateOfflineInstallsTheFetchedCommit(t *testing.T) {
+	github, log := gitSandbox(t)
+	t.Setenv("MAGPIE_FAKE_BUN_OFFLINE_GIT", "1")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	repo := newGitRepo(t, filepath.Join(github, "owner", "repo.git"))
+	const spec = "github:owner/repo"
+	if _, err := Add(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	if v := Installed(spec); v != "1.0.0" {
+		t.Fatalf("installed %s, want 1.0.0", v)
+	}
+	repo.release("2.0.0")
+	if h, err := GitHead(ctx, spec, true); err != nil || h == "" {
+		t.Fatalf("GitHead = %q, %v", h, err)
+	}
+	if err := Update(ctx); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if v := Installed(spec); v != "2.0.0" {
+		t.Fatalf("the offline update left the plugin at %s, want 2.0.0", v)
+	}
+	// the branch literal is back, so the next update still resolves it
+	b, err := os.ReadFile(filepath.Join(Dir(), "package.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pj struct {
+		Dependencies map[string]string `json:"dependencies"`
+	}
+	if json.Unmarshal(b, &pj) != nil || pj.Dependencies["my-oc-plugin"] != spec {
+		t.Fatalf("package.json keeps %q, want the spec %s", pj.Dependencies["my-oc-plugin"], spec)
+	}
+	// a second update moves it again: pinning the fetched commit for the run
+	// and putting the branch back didn't freeze the plugin at 2.0.0
+	repo.release("3.0.0")
+	forgetHeads()
+	if err := Update(ctx); err != nil {
+		t.Fatalf("second update: %v", err)
+	}
+	if v := Installed(spec); v != "3.0.0" {
+		t.Fatalf("the plugin froze at %s after a second update, want 3.0.0", v)
+	}
+	// the update ran offline, and no online update was made
+	runs := bunRuns(t, os.Getenv("HOME"))
+	offline, online := 0, 0
+	for _, r := range runs {
+		switch {
+		case strings.HasPrefix(r, "update --ignore-scripts --offline"):
+			offline++
+		case strings.HasPrefix(r, "update --ignore-scripts"):
+			online++
+		}
+	}
+	if offline == 0 {
+		t.Fatalf("no offline update ran:\n%s", strings.Join(runs, "\n"))
+	}
+	if online != 0 {
+		t.Fatalf("an online update was made after %d offline ones:\n%s", offline, log)
+	}
+}
+
+// The offline pinning of a first install leaves the spec: a plugin added
+// while its registry says nothing is installed from the fetch's cache, and
+// its spec is kept as it was given, so later updates resolve the branch.
+func TestGitInstallOfflineKeepsTheSpec(t *testing.T) {
+	github, _ := gitSandbox(t)
+	t.Setenv("MAGPIE_FAKE_BUN_OFFLINE_GIT", "1")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	newGitRepo(t, filepath.Join(github, "owner", "repo.git"))
+	// plugins/ as an install finds it with other plugins in: a package.json
+	// and a bun.lock without the one being added
+	if err := os.MkdirAll(Dir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(p, b string) {
+		if err := os.WriteFile(filepath.Join(Dir(), p), []byte(b), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("package.json", "{\n  \"name\": \"magpie-plugins\",\n  \"private\": true\n}\n")
+	write("bun.lock", "{\n  \"lockfileVersion\": 2,\n  \"configVersion\": 1,\n  \"workspaces\": {\n    \"\": {\n      \"name\": \"magpie-plugins\",\n      \"dependencies\": {},\n    },\n  },\n  \"packages\": {\n  }\n}\n")
+	const spec = "github:owner/repo"
+	if _, err := Add(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	if v := Installed(spec); v != "1.0.0" {
+		t.Fatalf("installed %s, want 1.0.0", v)
+	}
+	b, err := os.ReadFile(filepath.Join(Dir(), "package.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pj struct {
+		Dependencies map[string]string `json:"dependencies"`
+	}
+	if json.Unmarshal(b, &pj) != nil || pj.Dependencies["my-oc-plugin"] != spec {
+		t.Fatalf("package.json keeps %q, want the spec %s", pj.Dependencies["my-oc-plugin"], spec)
+	}
+	if c := GitCommit(spec); c == "" {
+		t.Fatal("no commit was recorded for the plugin")
 	}
 }
 
