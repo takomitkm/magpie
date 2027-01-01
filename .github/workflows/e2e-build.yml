@@ -1,0 +1,61 @@
+name: E2E build (offline git update)
+
+# One-off: cross-compile the Windows CLI for two commits (the buggy
+# baseline and the fix) so they can be run end-to-end. Dispatch with the
+# two SHAs. Nothing here is a release; it uploads two artifacts only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: 'Buggy baseline commit to build'
+        required: true
+        type: string
+      fix_sha:
+        description: 'Fixed commit to build'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: windows/amd64 cli (${{ matrix.which }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - which: baseline
+            sha: ${{ github.event.inputs.base_sha }}
+          - which: fixed
+            sha: ${{ github.event.inputs.fix_sha }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 1
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build
+        env:
+          COMMIT: ${{ matrix.sha }}
+        run: |
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -tags "nogui grpcnotrace" -trimpath \
+            -ldflags="-s -w -X main.version=${{ matrix.which }}-${COMMIT:0:9}" \
+            -o magpie.exe .
+          ls -la magpie.exe
+          sha256sum magpie.exe | tee magpie.exe.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: magpie-${{ matrix.which }}-windows-amd64
+          path: |
+            magpie.exe
+            magpie.exe.sha256
