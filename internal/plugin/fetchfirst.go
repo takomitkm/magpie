@@ -84,7 +84,11 @@ func wantedOf(ctx context.Context) *wanted {
 // is why there is nothing to run online for (wanted.only), or nil: a Bun
 // that can't finish offline (another plugin's files gone from the cache, a
 // cache turned off, a bun.lock that has a dependency at another version)
-// is run as it was before there was a cache to go by. installMu held.
+// is run as it was before there was a cache to go by. err is also a pin
+// that stayed when it did: the plugin is installed, and what's left is the
+// directory naming a commit instead of the branch, which is said rather
+// than lost, because a plugin that stops following its branch is the one
+// thing the pin may not do. installMu held.
 func fromCache(ctx context.Context, bun string, args ...string) (ok bool, err error) {
 	w := wantedOf(ctx)
 	if w == nil {
@@ -94,12 +98,20 @@ func fromCache(ctx context.Context, bun string, args ...string) (ok bool, err er
 	out, rerr := bunCommand(ctx, bun, Dir(), slices.Insert(slices.Clone(args), 2, "--offline")...).CombinedOutput()
 	if rerr == nil && w.in() {
 		if finish != nil {
-			finish(true)
+			if uerr := finish(true); uerr != nil {
+				return true, fmt.Errorf("installed %s from Bun's cache, but %w", w.name, uerr)
+			}
 		}
 		return true, nil
 	}
 	if finish != nil {
-		finish(false)
+		// the run is to be made online, where a spec at a commit is what
+		// keeps it from the branch it follows: the undo is asked for again
+		// through the journal before that happens, and not after
+		if uerr := finish(false); uerr != nil {
+			log.Printf("plugins: %s: not put back by hand, so from its journal: %v", w.name, uerr)
+			unpinLeftover()
+		}
 	}
 	if w.only != nil {
 		return false, w.only
@@ -108,14 +120,156 @@ func fromCache(ctx context.Context, bun string, args ...string) (ok bool, err er
 	return false, nil
 }
 
+// pinJournalName is the file plugins/ keeps while an offline git update has
+// its dependency pinned to a commit, and pinLeft is how long a failed undo
+// of one is asked for again before magpie gives up on it and says so.
+const (
+	pinJournalName = ".offline-pin.json"
+	pinLeft        = 24 * time.Hour
+)
+
+// pinJournal is the record of one unfinished pin: what was written, in place
+// of what, so that a magpie killed mid-run — by its own defer not being run,
+// by a Stop, by a power cut — has its transaction undone by the next one.
+//
+// It matters because a pin that stays is not a wart but the bug this whole
+// change is here to avoid: plugins/package.json naming a commit reads back as
+// a spec the user pinned on purpose, and an update never re-resolves one, so
+// the plugin would freeze at that commit for good.
+type pinJournal struct {
+	// Name is the plugin whose dependency was pinned
+	Name string `json:"name"`
+	// Pinned is what was put in its place: "<repo>#<commit>"
+	Pinned string `json:"pinned"`
+	// Literal is what the files said before, and must say again
+	Literal string `json:"literal"`
+	// Made is when, for the log line of an undo that comes after a restart
+	Made string `json:"made"`
+}
+
+func pinJournalPath() string { return filepath.Join(Dir(), pinJournalName) }
+
+// readPinJournal is the transaction plugins/ is in the middle of, if any.
+func readPinJournal() (pinJournal, bool) {
+	b, err := os.ReadFile(pinJournalPath())
+	if err != nil {
+		return pinJournal{}, false
+	}
+	var j pinJournal
+	if json.Unmarshal(b, &j) != nil || j.Name == "" || j.Pinned == "" || j.Literal == "" {
+		// one magpie wrote without the fields to undo itself by: nothing to
+		// do with it, and it would stand in the way of a real pin
+		_ = os.Remove(pinJournalPath())
+		return pinJournal{}, false
+	}
+	return j, true
+}
+
+// write says the pin has begun, before the pin is made: without the journal
+// there is nothing to undo a pin by after a magpie that died mid-run.
+func (j pinJournal) write() error {
+	b, err := json.MarshalIndent(j, "", "  ")
+	if err != nil {
+		return err
+	}
+	return edit.WriteAtomic(pinJournalPath(), append(b, '\n'))
+}
+
+// done is called when the journal's files say what they said before the pin,
+// or no longer say the pin at all: either way there is no transaction left.
+func (j pinJournal) done() {
+	if err := os.Remove(pinJournalPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("plugins: %s: the pin of its offline update couldn't be called off: %v", j.Name, err)
+	}
+}
+
+// undo puts the branch literal back where the pin put a commit: in
+// plugins/package.json's dependency and in the part of plugins/bun.lock that
+// repeats it. The lock's packages entry stays at the commit the run installed,
+// which is the state a git update leaves on its own.
+//
+// It reads the files as they are now rather than writing back what they were,
+// so that a bun run that rewrote them in the meantime keeps its own changes.
+// An error is only for a file that couldn't be made to say the branch again;
+// a file that no longer names the pinned spec has nothing of this transaction
+// in it, and is left alone. installMu held.
+func (j pinJournal) undo() error {
+	var errs []error
+	if _, err := setDep(filepath.Join(Dir(), "package.json"), j.Name, j.Pinned, j.Literal); err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("package.json couldn't be put back: %w", err))
+	}
+	lockPath := filepath.Join(Dir(), "bun.lock")
+	if cur, err := os.ReadFile(lockPath); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("bun.lock couldn't be read: %w", err))
+		}
+	} else {
+		head, rest, ok := packagesAt(string(cur))
+		if !ok {
+			errs = append(errs, fmt.Errorf("bun.lock has no packages section to keep"))
+		} else if !strings.Contains(head, `"`+j.Name+`": "`+j.Pinned+`"`) {
+			// as with package.json: no pin of this transaction to take out
+		} else if err := edit.WriteAtomic(lockPath, []byte(strings.Replace(head,
+			`"`+j.Name+`": "`+j.Pinned+`"`, `"`+j.Name+`": "`+j.Literal+`"`, 1)+rest)); err != nil {
+			errs = append(errs, fmt.Errorf("bun.lock couldn't be put back: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// unpinLeftover finishes the transaction a magpie that was killed, crashed,
+// or lost power mid-update left unfinished: it puts back the branch a pinned
+// leftover was written over, and calls off the journal only when the files
+// are known to be as they were.
+//
+// It is run where plugins/ is about to be read or written — at magpie's start
+// (KeepUpdated) and at each bun command's mending (mendPackageJSON) — because
+// the leftover's harm is read into the plan before it is acted on: an update
+// of a spec that names a commit doesn't ask the branch anything, so the plugin
+// would stay at that commit through every update after it. installMu held.
+func unpinLeftover() {
+	j, ok := readPinJournal()
+	if !ok {
+		return
+	}
+	err := j.undo()
+	if err == nil {
+		log.Printf("plugins: %s: the branch its updates come from was put back after a run that didn't finish%s",
+			j.Name, pinnedSince(j.Made))
+		j.done()
+		return
+	}
+	// asked for again at the next boundary, which is what the journal stands
+	// for; a day of boundaries not managing it is a directory magpie can't
+	// write, and saying so once more each time helps nobody
+	if st, serr := os.Stat(pinJournalPath()); serr == nil && time.Since(st.ModTime()) > pinLeft {
+		log.Printf("plugins: %s: left at %s, and given up on after a day: %v", j.Name, j.Pinned, err)
+		j.done()
+		return
+	}
+	log.Printf("plugins: %s: still pinned at %s: %v", j.Name, j.Pinned, err)
+}
+
+// pinnedSince is the " (pinned since 2027-01-01T10:00:00Z)" of an undo after a
+// restart, which is worth knowing: it says how long the plugin was frozen.
+func pinnedSince(made string) string {
+	if made == "" {
+		return ""
+	}
+	return " (pinned since " + made + ")"
+}
+
 // pinFetchedCommit, for a bun update --offline of a git plugin, writes
 // plugins/package.json and plugins/bun.lock naming the commit fetchAlone put
 // in Bun's cache, and returns a function to call after the run: with true
 // the unpinned dependency literals go back (package.json and the lock's
 // workspaces section), the lock's packages entry staying at the fetched
-// commit; with false both files go back as they were. nil is returned when
-// there is nothing to pin: not an update, a non-git fetch, a spec already at
-// a commit, or no bun.lock entry read from the fetch.
+// commit; with false both files go back as they were. The function's error is
+// an undo that didn't happen, which is not a thing to lose: the journal stands
+// and the next bun run or magpie start finishes it (unpinLeftover).
+// nil is returned when there is nothing to pin: not an update, a non-git
+// fetch, a spec already at a commit, no bun.lock entry read from the fetch, or
+// a pin earlier than this one that isn't undone yet.
 //
 // Why: Bun 1.5.0's --offline update of a git dependency re-resolves the
 // branch from the network even with the commit already in its cache and in
@@ -128,8 +282,19 @@ func fromCache(ctx context.Context, bun string, args ...string) (ok bool, err er
 // two files for the run is what lets the fetch's cache be used; putting the
 // branch literal back after it is what keeps the next update re-resolving
 // the branch. installMu held.
-func (w *wanted) pinFetchedCommit(args []string) func(ok bool) {
+func (w *wanted) pinFetchedCommit(args []string) func(bool) error {
 	if len(args) < 1 || args[0] != "update" {
+		return nil
+	}
+	// a pin left by a run that never finished was undone by the boundary that
+	// got here (mendPackageJSON before every command that reads these files),
+	// and if its undo is still failing nothing is pinned on top of it
+	if j, left := readPinJournal(); left {
+		// its undo is failing, so nothing is pinned on top of it: the
+		// offline run is skipped and the update made online as it was
+		// before, which is slow and never wrong
+		log.Printf("plugins: %s: not pinned for its offline update: %s is still pinned at %s",
+			w.name, j.Name, j.Pinned)
 		return nil
 	}
 	if w.commit == "" || w.lockEntry == "" || w.name == "" {
@@ -179,85 +344,187 @@ func (w *wanted) pinFetchedCommit(args []string) func(ok bool) {
 		// fixed at a commit: nothing to retie
 		return nil
 	}
-	// Write package.json: the dependency pinned for the run.
-	deps[w.name] = pinned
-	raw, err := json.Marshal(deps)
-	if err != nil {
+	j := pinJournal{Name: w.name, Pinned: pinned, Literal: literal,
+		Made: time.Now().UTC().Format(time.RFC3339)}
+	// The journal is written before the pin: with nothing to undo by, a
+	// magpie killed mid-run leaves a plugin frozen at a commit for good,
+	// which is what the pin is here to avoid. So no journal is no pin.
+	if err := j.write(); err != nil {
+		log.Printf("plugins: %s: not pinned for its offline update: %v", w.name, err)
 		return nil
 	}
-	pj["dependencies"] = raw
-	b, err := json.MarshalIndent(pj, "", "  ")
-	if err != nil {
+	// giveUp is the way out of a transaction that got as far as writing
+	// package.json and no further: the file back as it was, and the journal
+	// called off, or left standing when the file itself won't be written.
+	giveUp := func(why error) func(bool) error {
+		log.Printf("plugins: %s: not pinned for its offline update: %v", w.name, why)
+		if err := edit.WriteAtomic(pjPath, oldPJ); err != nil {
+			log.Printf("plugins: %s: package.json was left pinned at %s and couldn't be put back: %v",
+				w.name, pinned, err)
+			return nil
+		}
+		j.done()
 		return nil
 	}
-	if err := edit.WriteAtomic(pjPath, append(b, '\n')); err != nil {
+	// Write package.json: the dependency pinned for the run. Nothing of the
+	// file is changed when this fails — what it writes is rendered whole and
+	// put down through a temp and a rename — so the journal is called off.
+	if _, err := setDep(pjPath, w.name, literal, pinned); err != nil {
+		log.Printf("plugins: %s: not pinned for its offline update: %v", w.name, err)
+		j.done()
 		return nil
 	}
 	// Write bun.lock: the workspaces literal pinned, the packages entry the
 	// fetch's own.
-	lock := string(oldLock)
-	ws, packages, ok := strings.Cut(lock, `"packages"`)
+	ws, rest, ok := packagesAt(string(oldLock))
 	if !ok {
-		_ = edit.WriteAtomic(pjPath, oldPJ)
-		return nil
+		return giveUp(errors.New("bun.lock has no packages section"))
 	}
 	ws = strings.Replace(ws, `"`+w.name+`": "`+literal+`"`, `"`+w.name+`": "`+pinned+`"`, 1)
 	// an update's dependency is in plugins/bun.lock already: its entry is
 	// put at the fetched commit, so the run installs that and not the branch
-	entry := fetchedEntry(w.name, packages)
+	entry := fetchedEntry(w.name, rest)
 	if entry == "" {
-		_ = edit.WriteAtomic(pjPath, oldPJ)
-		return nil
+		return giveUp(fmt.Errorf("bun.lock has no entry for %s", w.name))
 	}
-	packages = strings.Replace(packages, entry, w.lockEntry, 1)
-	if err := edit.WriteAtomic(lockPath, []byte(ws+`"packages"`+packages)); err != nil {
-		_ = edit.WriteAtomic(pjPath, oldPJ)
-		return nil
+	rest = strings.Replace(rest, entry, w.lockEntry, 1)
+	if err := edit.WriteAtomic(lockPath, []byte(ws+rest)); err != nil {
+		return giveUp(err)
 	}
-	return func(success bool) {
+	return func(success bool) error {
 		if !success {
-			_ = edit.WriteAtomic(pjPath, oldPJ)
-			_ = edit.WriteAtomic(lockPath, oldLock)
-			return
+			// nothing came of the offline run: both files go back as they
+			// were, which is what the online retry has to be given
+			err := errors.Join(writeBack(pjPath, oldPJ), writeBack(lockPath, oldLock))
+			if err == nil {
+				j.done()
+				return nil
+			}
+			// the pin stands. It is asked for again through the journal
+			// before that online retry reads the files (fromCache), and at
+			// every bun run and magpie start after it (unpinLeftover).
+			log.Printf("plugins: %s: left at %s for the next run to put back: %v", w.name, pinned, err)
+			return err
 		}
 		// Put the unpinned literals back; the lock's packages entry stays
 		// at the fetched commit, as an install leaves it.
-		if cur, err := os.ReadFile(pjPath); err == nil {
-			var m map[string]json.RawMessage
-			var d map[string]string
-			if json.Unmarshal(cur, &m) == nil && m["dependencies"] != nil && json.Unmarshal(m["dependencies"], &d) == nil {
-				d[w.name] = literal
-				if raw, err := json.Marshal(d); err == nil {
-					m["dependencies"] = raw
-					if b, err := json.MarshalIndent(m, "", "  "); err == nil {
-						_ = edit.WriteAtomic(pjPath, append(b, '\n'))
-					}
-				}
-			}
+		if err := j.undo(); err != nil {
+			log.Printf("plugins: %s: still pinned at %s: %v", w.name, pinned, err)
+			return fmt.Errorf("the commit it pinned it to is still written in plugins/: %w", err)
 		}
-		if cur, err := os.ReadFile(lockPath); err == nil {
-			s := string(cur)
-			head, tail, ok := strings.Cut(s, `"packages"`)
-			if ok {
-				head = strings.Replace(head, `"`+w.name+`": "`+pinned+`"`, `"`+w.name+`": "`+literal+`"`, 1)
-				_ = edit.WriteAtomic(lockPath, []byte(head+`"packages"`+tail))
-			}
-		}
+		j.done()
+		return nil
 	}
 }
 
-// fetchedEntry finds the "<name>": [...] line in a bun.lock packages map.
+// setDep writes one dependency's literal into a package.json with the rest of
+// the file as it is, and only while that dependency still says what from says
+// it does: an undo of a pin then changes nothing but its own write and can't
+// step on a spec set in the meantime. changed is false for a file that never
+// named the dependency, which is an empty transaction rather than a failure.
+//
+// What's written is rendered whole before it is put down through a temp and a
+// rename, so a failure partway leaves the file as it was. installMu held.
+func setDep(path, name, from, to string) (changed bool, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(b, &m) != nil {
+		return false, fmt.Errorf("%s isn't an object", filepath.Base(path))
+	}
+	var d map[string]string
+	switch raw := m["dependencies"]; {
+	case raw == nil:
+		return false, nil
+	case json.Unmarshal(raw, &d) != nil:
+		return false, fmt.Errorf("%s's dependencies aren't a list of them", filepath.Base(path))
+	case d[name] != from:
+		return false, nil
+	}
+	d[name] = to
+	if m["dependencies"], err = json.Marshal(d); err != nil {
+		return false, err
+	}
+	out, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	if err := edit.WriteAtomic(path, append(out, '\n')); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// writeBack is edit.WriteAtomic with the error naming the file it's about.
+func writeBack(path string, b []byte) error {
+	if err := edit.WriteAtomic(path, b); err != nil {
+		return fmt.Errorf("%s couldn't be written back: %w", filepath.Base(path), err)
+	}
+	return nil
+}
+
+// fetchedEntry finds the "<name>": [...] entry of a bun.lock packages map,
+// ending at the bracket that closes it rather than the first one met: an
+// entry's metadata object can hold an array ("os": ["linux"]), and cutting
+// there would write half an entry into plugins/bun.lock and leave the rest of
+// the line to be replaced by nothing.
 func fetchedEntry(name, packages string) string {
-	prefix := `"` + name + `": [`
-	start := strings.Index(packages, prefix)
-	if start < 0 {
+	at := strings.Index(packages, `"`+name+`": [`)
+	if at < 0 {
 		return ""
 	}
-	end := strings.Index(packages[start:], "]")
-	if end < 0 {
-		return ""
+	depth, quoted, escaped := 0, false, false
+	for i := at; i < len(packages); i++ {
+		c := packages[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch {
+		case quoted && c == '\\':
+			escaped = true
+		case c == '"':
+			quoted = !quoted
+		case quoted:
+			// brackets inside a string are text, not structure
+		case c == '[':
+			depth++
+		case c == ']':
+			depth--
+			if depth == 0 {
+				return packages[at : i+1]
+			}
+		}
 	}
-	return packages[start : start+end+1]
+	return ""
+}
+
+// packagesKey is a "packages" key at the start of a line, with the
+// indentation it is written at.
+var packagesKey = lazyre.New(`(?m)^([ \t]*)"packages"[ \t]*:`)
+
+// packagesAt cuts a bun.lock at its packages map: what comes before is the
+// workspaces section, where every dependency's spec is written a second time
+// and is what an update resolves, and what comes from the key on is what was
+// resolved. The first key of that name isn't taken for it: a plugin whose
+// package is named "packages" has one inside its own workspaces'
+// dependencies, and the file's is the shallowest-indented.
+func packagesAt(lock string) (head, rest string, ok bool) {
+	at, shallowest := -1, 0
+	for _, m := range packagesKey.FindAllStringSubmatchIndex(lock, -1) {
+		// m[0] is where the line starts, m[2]:m[3] the indentation before the
+		// key, which is how the file's own is told from a dependency of that
+		// name written deeper in
+		if n := m[3] - m[2]; at < 0 || n < shallowest {
+			at, shallowest = m[0], n
+		}
+	}
+	if at < 0 {
+		return "", "", false
+	}
+	return lock[:at], lock[at:], true
 }
 
 // in is whether plugins/ has what was wanted.
@@ -537,16 +804,16 @@ func fetchAlone(ctx context.Context, bun, what string, t *distTarball) (*wanted,
 	return w, nil
 }
 
-// fetchLockPackages reads the "packages" section of the bun.lock bun wrote
-// in a fetch folder, so the offline install in plugins/ can name the exact
-// commit and integrity the fetch put in Bun's cache.
+// fetchLockPackages reads the packages part of the bun.lock bun wrote in a
+// fetch folder, so the offline install in plugins/ can name the exact commit
+// and integrity the fetch put in Bun's cache.
 func fetchLockPackages(dir string) string {
 	b, err := os.ReadFile(filepath.Join(dir, "bun.lock"))
 	if err != nil {
 		return ""
 	}
-	_, packages, _ := strings.Cut(string(b), `"packages"`)
-	return packages
+	_, rest, _ := packagesAt(string(b))
+	return rest
 }
 
 // fetchDir makes the folder of a fetch: plugins/'s own settings for Bun,

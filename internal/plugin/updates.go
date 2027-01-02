@@ -487,6 +487,15 @@ func InstallMissing(ctx context.Context) (int, error) {
 // Each look, and magpie's start, asks the malware advisories of every
 // npm plugin at its version installed first (CheckInstalled).
 func KeepUpdated(ctx context.Context) {
+	// the first thing magpie does with plugins/ at its start is take back a
+	// commit pin an earlier magpie was killed over, before the Load below
+	// reads the specs and before any update asks a branch nothing (the pin
+	// of an offline update is a transaction with a journal standing for it,
+	// and a spec naming a commit is one that stops being followed — #12186).
+	// installMu, as every write of these two files is under it.
+	installMu.Lock()
+	unpinLeftover()
+	installMu.Unlock()
 	sweepFetches()
 	sweepBunZips()
 	lookForMalware(ctx)

@@ -166,6 +166,15 @@ func TestGitUpdateOfflineInstallsTheFetchedCommit(t *testing.T) {
 	if json.Unmarshal(b, &pj) != nil || pj.Dependencies["my-oc-plugin"] != spec {
 		t.Fatalf("package.json keeps %q, want the spec %s", pj.Dependencies["my-oc-plugin"], spec)
 	}
+	// and the same in the lock's two halves: the workspaces spec is what the
+	// next update resolves, and the packages entry is what this one installed
+	if l, r := lockSays(t, "my-oc-plugin"); l != spec || !SameCommit(r, GitCommit(spec)) {
+		t.Fatalf("bun.lock says %q at %q, want the spec at the commit installed (%s)",
+			l, r, GitCommit(spec))
+	}
+	if _, err := os.Stat(pinJournalPath()); !os.IsNotExist(err) {
+		t.Fatalf("an update that finished left its transaction on record: %v", err)
+	}
 	// a second update moves it again: pinning the fetched commit for the run
 	// and putting the branch back didn't freeze the plugin at 2.0.0
 	repo.release("3.0.0")
@@ -175,6 +184,10 @@ func TestGitUpdateOfflineInstallsTheFetchedCommit(t *testing.T) {
 	}
 	if v := Installed(spec); v != "3.0.0" {
 		t.Fatalf("the plugin froze at %s after a second update, want 3.0.0", v)
+	}
+	if l, r := lockSays(t, "my-oc-plugin"); l != spec || !SameCommit(r, GitCommit(spec)) {
+		t.Fatalf("bun.lock after the second update says %q at %q, want the spec at %s",
+			l, r, GitCommit(spec))
 	}
 	// the update ran offline, and no online update was made
 	runs := bunRuns(t, os.Getenv("HOME"))
@@ -193,6 +206,107 @@ func TestGitUpdateOfflineInstallsTheFetchedCommit(t *testing.T) {
 	if online != 0 {
 		t.Fatalf("an online update was made after %d offline ones:\n%s", offline, log)
 	}
+}
+
+// A magpie stopped between the pin and the undo — killed, crashed, out of
+// power, so its defer never ran — leaves plugins/package.json and
+// plugins/bun.lock naming the commit. That leftover is the one thing this
+// change may not do: a spec that names a commit reads back as one the user
+// fixed on purpose, and an update never asks the branch anything about it, so
+// the plugin would sit at that commit through every update after it. The
+// journal is what the next update undoes it by, and undoes it *before* the
+// specs are read, so that same update installs what the repository is at now.
+func TestGitUpdateUndoesALeftoverPin(t *testing.T) {
+	github, _ := gitSandbox(t)
+	t.Setenv("MAGPIE_FAKE_BUN_OFFLINE_GIT", "1")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	repo := newGitRepo(t, filepath.Join(github, "owner", "repo.git"))
+	const spec = "github:owner/repo"
+	if _, err := Add(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	repo.release("2.0.0")
+	forgetHeads()
+	if err := Update(ctx); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if v := Installed(spec); v != "2.0.0" {
+		t.Fatalf("installed %s, want 2.0.0 before the leftover is made", v)
+	}
+
+	// the transaction of a run that will not come back, made by the function
+	// that makes it, so it is exactly what a killed magpie leaves
+	w := &wanted{
+		name:      "my-oc-plugin",
+		commit:    GitCommit(spec),
+		lockEntry: fetchedEntry("my-oc-plugin", lockPackages(t)),
+	}
+	if w.commit == "" || w.lockEntry == "" {
+		t.Fatalf("the update left nothing to pin by: %+v", w)
+	}
+	finish := w.pinFetchedCommit([]string{"update", "--ignore-scripts", w.name})
+	if finish == nil {
+		t.Fatal("the pin of a git update wasn't made at all")
+	}
+	_ = finish // and never called
+	if b, err := os.ReadFile(filepath.Join(Dir(), "package.json")); err != nil ||
+		!strings.Contains(string(b), "#"+w.commit) {
+		t.Fatalf("the leftover isn't a pinned package.json: %s (%v)", b, err)
+	}
+	if _, err := os.Stat(pinJournalPath()); err != nil {
+		t.Fatalf("the leftover has no journal to undo it by: %v", err)
+	}
+
+	// the repository moves, and the update after the restart follows it
+	repo.release("3.0.0")
+	forgetHeads()
+	if err := Update(ctx); err != nil {
+		t.Fatalf("update over a leftover pin: %v", err)
+	}
+	if v := Installed(spec); v != "3.0.0" {
+		t.Fatalf("the plugin is frozen at %s by a pin no one asked for, want 3.0.0", v)
+	}
+	b, err := os.ReadFile(filepath.Join(Dir(), "package.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pj struct {
+		Dependencies map[string]string `json:"dependencies"`
+	}
+	if json.Unmarshal(b, &pj) != nil || pj.Dependencies["my-oc-plugin"] != spec {
+		t.Fatalf("package.json keeps %q after the recovery, want the branch spec %s", pj.Dependencies["my-oc-plugin"], spec)
+	}
+	lock := string(mustRead(t, filepath.Join(Dir(), "bun.lock")))
+	if !strings.Contains(lock, `"my-oc-plugin": "`+spec+`"`) {
+		t.Fatalf("bun.lock's workspaces kept the leftover pin:\n%s", lock)
+	}
+	if !strings.Contains(lock, "#"+GitCommit(spec)) {
+		t.Fatalf("bun.lock's packages entry isn't at what the run installed:\n%s", lock)
+	}
+	if _, err := os.Stat(pinJournalPath()); !os.IsNotExist(err) {
+		t.Fatalf("the journal of a recovered transaction stands: %v", err)
+	}
+}
+
+// lockPackages is plugins/bun.lock's packages part, which is where an entry
+// is looked for.
+func lockPackages(t *testing.T) string {
+	t.Helper()
+	_, rest, ok := packagesAt(string(mustRead(t, filepath.Join(Dir(), "bun.lock"))))
+	if !ok {
+		t.Fatal("plugins/bun.lock has no packages map")
+	}
+	return rest
+}
+
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 // The offline pinning of a first install leaves the spec: a plugin added

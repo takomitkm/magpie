@@ -205,18 +205,22 @@ func runBun(ctx context.Context, bun string, args ...string) ([]byte, error) {
 	return out, err
 }
 
-// mendPackageJSON cuts what follows plugins/package.json's object off. Bun
-// on Windows can write a shorter package.json over a longer one without
-// truncating it (klmno1993, plugins#405: a bun remove left the old file's
-// last 56 bytes after the closing brace), and every bun add after it
-// fails on bun's "failed to read/parse package.json", whatever
-// the plugin. The object is kept as written; the whole file is kept as
-// package.json.broken. A file whose start isn't an object is left alone.
-// installMu held.
+// mendPackageJSON makes plugins/ ready for bun to read: the cut below, and a
+// commit pin left by an update that didn't finish put back. Bun on Windows
+// can write a shorter package.json over a longer one without truncating it
+// (klmno1993, plugins#405: a bun remove left the old file's last 56 bytes
+// after the closing brace), and every bun add after it fails on bun's
+// "failed to read/parse package.json", whatever the plugin. The object is
+// kept as written; the whole file is kept as package.json.broken. A file
+// whose start isn't an object is left alone. installMu held.
 func mendPackageJSON() {
+	// before bun reads the specs, and again after it, as cutPackageJSON is:
+	// a spec that names a commit is one an update never re-resolves (#12186)
+	unpinLeftover()
 	cutPackageJSON()
 	// and a spec's token out of what bun keeps of it (#8194)
 	leaveUsersOutOfBun()
+	unpinLeftover()
 }
 
 // cutPackageJSON is mendPackageJSON's cut. installMu held.
