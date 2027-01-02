@@ -1,16 +1,17 @@
 package plugin
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -47,47 +48,55 @@ type servedGitHub struct {
 }
 
 func (g *servedGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// what Bun and magpie ask is worth seeing when a run goes wrong
+	fmt.Fprintln(os.Stderr, "served github:", r.Method, r.URL.Path)
 	p := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	if len(p) < 4 || p[0] != "repos" {
 		http.NotFound(w, r)
 		return
 	}
 	owner, repo, what := p[1], p[2], p[3]
-	ref := strings.Join(p[4:], "/")
-	var sha string
-	var err error
-	if what == "commits" {
-		if sha, err = g.resolve(r.URL.Query().Get("sha")); err != nil {
-			http.Error(w, `{"message":"No commit found for SHA: `+ref+`"}`, http.StatusUnprocessableEntity)
+	switch what {
+	case "commits":
+		sha, err := g.resolve(r.URL.Query().Get("sha"))
+		if err != nil {
+			http.Error(w, `{"message":"No commit found for SHA"}`, http.StatusUnprocessableEntity)
 			return
 		}
 		fmt.Fprintf(w, `[{"sha": %q, "commit": {"message": "x"}}]`, sha)
-		return
-	}
-	if what != "tarball" {
+	case "tarball":
+		g.tarballs.Add(1)
+		sha, err := g.resolve(strings.Join(p[4:], "/"))
+		if err != nil {
+			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+			return
+		}
+		// GitHub's archive of a commit: a gzipped tar whose one folder is named
+		// for it (repository.rs's github_tarball_tag), which is what Bun reads
+		// the commit, the .bun-tag and the cache entry off. Made whole before it
+		// is written — a plugin's archive is a few kilobytes, and a pipe that
+		// nobody drains holds a connection a test has no reason to wait on.
+		tar, err := exec.Command("git", "-C", g.bare, "archive", "--format=tar",
+			"--prefix="+owner+"-"+repo+"-"+sha[:min(7, len(sha))]+"/", sha).Output()
+		if err != nil {
+			http.Error(w, `{"message":"git archive failed"}`, http.StatusInternalServerError)
+			return
+		}
+		var gzipped bytes.Buffer
+		zw := gzip.NewWriter(&gzipped)
+		if _, err := zw.Write(tar); err != nil {
+			http.Error(w, `{"message":"gzip failed"}`, http.StatusInternalServerError)
+			return
+		}
+		if err := zw.Close(); err != nil {
+			http.Error(w, `{"message":"gzip failed"}`, http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(gzipped.Len()))
+		_, _ = w.Write(gzipped.Bytes())
+	default:
 		http.NotFound(w, r)
-		return
-	}
-	g.tarballs.Add(1)
-	if err != nil {
-		http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
-		return
-	}
-	// GitHub's archive of a commit: a gzipped tar whose one folder is named
-	// for it (repository.rs's github_tarball_tag)
-	out, err := exec.Command("git", "-C", g.bare, "archive", "--format=tar",
-		"--prefix="+owner+"-"+repo+"-"+sha[:min(7, len(sha))]+"/", sha).StdoutPipe()
-	if err != nil {
-		http.Error(w, `{"message":"git archive failed"}`, http.StatusInternalServerError)
-		return
-	}
-	gz := gzip.NewWriter(w)
-	_, cpErr := io.Copy(gz, out)
-	if err := gz.Close(); err != nil {
-		return
-	}
-	if cpErr != nil {
-		http.Error(w, `{"message":"archive cut"}`, http.StatusInternalServerError)
 	}
 }
 
@@ -230,6 +239,7 @@ func TestGitUpdateOfflineWithRealBun(t *testing.T) {
 
 	// 1. the plugin is installed the way it is in the field: a branch spec
 	// through GitHub, Bun resolving it to a commit
+	t.Log("add github:owner/repo through the served repository")
 	if _, err := Add(ctx, spec); err != nil {
 		t.Fatalf("add: %v", err)
 	}
@@ -254,6 +264,7 @@ func TestGitUpdateOfflineWithRealBun(t *testing.T) {
 	}
 	gh.offline.Store(true)
 	defer gh.offline.Store(false)
+	t.Log("network cut for commands in plugins/; cycle to 2.0.0")
 	if err := gh.offlineCycle(t, ctx, spec, name); err != nil {
 		t.Fatalf("offline update: %v", err)
 	}
@@ -288,6 +299,7 @@ func TestGitUpdateOfflineWithRealBun(t *testing.T) {
 	repo.release("3.0.0")
 	forgetHeads()
 	third := repoHead(t, repo)
+	t.Log("cycle to 3.0.0")
 	if err := gh.offlineCycle(t, ctx, spec, name); err != nil {
 		t.Fatalf("second offline update: %v", err)
 	}
@@ -309,6 +321,7 @@ func TestGitUpdateOfflineWithRealBun(t *testing.T) {
 	// the network cut
 	repo.release("4.0.0")
 	forgetHeads()
+	t.Log("one cycle through magpie's own entry, Update")
 	if err := Update(ctx); err != nil {
 		t.Fatalf("update through magpie's own entry: %v", err)
 	}
