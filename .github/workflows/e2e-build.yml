@@ -1,10 +1,11 @@
 name: E2E build (offline git update)
 
-# One-off: cross-compile the Windows CLI for two commits (the buggy
-# baseline and the fix) so they can be run end-to-end. The two SHAs are
-# pinned here: e4eb483f2 is the buggy parent of the fix, 22559795d is the
-# fix commit on fix/offline-git-update. Nothing here is a release; it
-# uploads two artifacts only.
+# One-off: cross-compile the Windows CLI for two commits — the buggy baseline
+# and the fix — so they can be run end-to-end on a machine, and test the fix
+# against the Bun CI installs rather than against a model of it. The two SHAs
+# are pinned here: a6d6fdf18 is upstream main without the fix, 04a42bb1d is its
+# tip on fix/offline-git-update. Nothing here is a release; it uploads two
+# artifacts only.
 
 on:
   push:
@@ -15,6 +16,59 @@ permissions:
   contents: read
 
 jobs:
+  # The offline behaviour is Bun's own, so the claim is checked with Bun's own:
+  # test.yml installs 1.5.0 the same way (oven-sh/setup-bun). A repository is
+  # served the way api.github.com serves one, the network is cut for the
+  # commands run in plugins/, and bun update --offline is what installs the
+  # fetched commit — with both halves of the lock and package.json checked
+  # afterwards, and a second release moving the plugin again. Those tests skip
+  # without bun on PATH, so this job is what says whether they ran.
+  real-bun:
+    name: offline git update against real Bun
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # internal/plugin builds through internal/fonts, which wants the headers
+      # and the tag test.yml installs for Linux (libfontconfig1-dev comes with
+      # them); without them the build fails over pkg-config.
+      - name: Install GTK and WebKitGTK
+        timeout-minutes: 15
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Tags
+        id: tags
+        run: echo "tags=gtk3" >> "$GITHUB_OUTPUT"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+
+      - name: What Bun is being tested
+        run: bun --version && go version && id -u
+
+      - name: The fix against Bun itself
+        run: |
+          go test -v -count=1 -timeout 20m -tags "${{ steps.tags.outputs.tags }}" ./internal/plugin/ \
+            -run '^(TestGitUpdateOfflineWithRealBun|TestRealBunOfflineRefusesABranchSpec)$'
+
+      # The pin as a transaction: the journal an interrupted run leaves, the
+      # undo of a lock in the shapes a real bun writes, and the failures that
+      # are said rather than swallowed. Run as root a folder's mode holds no
+      # write, which two of these depend on — so the job says so and fails.
+      - name: The pin's recovery, on the shapes of a real lock
+        run: |
+          test "$(id -u)" != 0 || { echo "running as root: the write-failure tests would be skipped"; exit 1; }
+          go test -v -count=1 -timeout 20m -tags "${{ steps.tags.outputs.tags }}" ./internal/plugin/ \
+            -run '^(TestOfflinePinOnARealLockfile|TestUnpinLeftoverUndoesAKilledRunsPin|TestUnpinLeftoverWithNothingLeftToUndo|TestUnpinLeftoverKeepsTrying|TestSetDepSaysWhenItCantWrite|TestCorruptJournalIsPutAsideNotDeleted|TestMagpieStartUndoesALeftoverPin|TestGitUpdateOfflineInstallsTheFetchedCommit|TestGitUpdateUndoesALeftoverPin|TestGitUpdateStopsForAnUnrecoverablePin|TestGitInstallOfflineKeepsTheSpec)$'
+
   build:
     name: windows/amd64 cli (${{ matrix.which }})
     strategy:
@@ -22,9 +76,9 @@ jobs:
       matrix:
         include:
           - which: baseline
-            sha: e4eb483f20ccc483f902f73b3fd1fa28d1616ff2
+            sha: a6d6fdf1871e44852eadcc447465cfbf9958ed40
           - which: fixed
-            sha: 22559795d8278826ab479dfc61697b535a29ced4
+            sha: 04a42bb1da0ccb5a2bfa871eb9bcb2d2a25c47e7
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
