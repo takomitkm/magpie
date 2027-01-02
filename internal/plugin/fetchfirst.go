@@ -84,17 +84,26 @@ func wantedOf(ctx context.Context) *wanted {
 // is why there is nothing to run online for (wanted.only), or nil: a Bun
 // that can't finish offline (another plugin's files gone from the cache, a
 // cache turned off, a bun.lock that has a dependency at another version)
-// is run as it was before there was a cache to go by. err is also a pin
-// that stayed when it did: the plugin is installed, and what's left is the
-// directory naming a commit instead of the branch, which is said rather
-// than lost, because a plugin that stops following its branch is the one
-// thing the pin may not do. installMu held.
+// is run as it was before there was a cache to go by. Two other answers come
+// from here too: an undo that couldn't be made after the plugin was installed
+// (the directory names a commit instead of the branch, which is said rather than
+// lost, because a plugin that stops following its branch is the one thing the pin
+// may not do), and a pin of an earlier run that no undo has taken back — which
+// stops the command outright, offline and online alike, and is not returned as a
+// cache miss. installMu held.
 func fromCache(ctx context.Context, bun string, args ...string) (ok bool, err error) {
 	w := wantedOf(ctx)
 	if w == nil {
 		return false, nil
 	}
-	finish := w.pinFetchedCommit(args)
+	finish, blocked := w.pinFetchedCommit(args)
+	if blocked != nil {
+		// neither the offline run nor the online retry of it: both read the same
+		// pinned files, and both would report the plugin moved while staying on
+		// the commit a finished run left behind. Not a cache miss either — that
+		// word tells runBun to ask again online.
+		return false, blocked
+	}
 	out, rerr := bunCommand(ctx, bun, Dir(), slices.Insert(slices.Clone(args), 2, "--offline")...).CombinedOutput()
 	if rerr == nil && w.in() {
 		if finish != nil {
@@ -105,12 +114,15 @@ func fromCache(ctx context.Context, bun string, args ...string) (ok bool, err er
 		return true, nil
 	}
 	if finish != nil {
-		// the run is to be made online, where a spec at a commit is what
-		// keeps it from the branch it follows: the undo is asked for again
-		// through the journal before that happens, and not after
+		// the run is to be made online, where a spec at a commit is what keeps it
+		// from the branch it follows: the undo is asked for again through the
+		// journal before that happens, and when even that fails the online run is
+		// stopped with it, not allowed past it
 		if uerr := finish(false); uerr != nil {
 			log.Printf("plugins: %s: not put back by hand, so from its journal: %v", w.name, uerr)
-			unpinLeftover()
+			if uerr = unpinLeftover(); uerr != nil {
+				return false, fmt.Errorf("%s wasn't put back to the branch it follows, so it wasn't asked for online either: %w", w.name, uerr)
+			}
 		}
 	}
 	if w.only != nil {
@@ -120,13 +132,17 @@ func fromCache(ctx context.Context, bun string, args ...string) (ok bool, err er
 	return false, nil
 }
 
-// pinJournalName is the file plugins/ keeps while an offline git update has
-// its dependency pinned to a commit, and pinLeft is how long a failed undo
-// of one is asked for again before magpie gives up on it and says so.
-const (
-	pinJournalName = ".offline-pin.json"
-	pinLeft        = 24 * time.Hour
-)
+// pinJournalName is the file plugins/ keeps while an offline git update has its
+// dependency pinned to a commit. It goes away only once the files are known to
+// name the branch again — not because undoing it has been failing for a while,
+// which is the very state it is kept for. What an unfinished pin costs is one
+// line in the log per run of magpie (pinSaid), not its record.
+const pinJournalName = ".offline-pin.json"
+
+// pinSaid is the plugins magpie has said an unfinished pin about already:
+// unpinLeftover is met at every bun command, and the same line at each of them
+// teaches nobody anything new.
+var pinSaid sync.Map
 
 // pinJournal is the record of one unfinished pin: what was written, in place
 // of what, so that a magpie killed mid-run — by its own defer not being run,
@@ -157,12 +173,32 @@ func readPinJournal() (pinJournal, bool) {
 	}
 	var j pinJournal
 	if json.Unmarshal(b, &j) != nil || j.Name == "" || j.Pinned == "" || j.Literal == "" {
-		// one magpie wrote without the fields to undo itself by: nothing to
-		// do with it, and it would stand in the way of a real pin
-		_ = os.Remove(pinJournalPath())
+		// One journal magpie can't undo itself by. It isn't thrown away: if the
+		// files around it name a commit, this is the only note of what the
+		// commit replaced, and a human may still read it — so it is put aside
+		// under its own name, as cutPackageJSON keeps a package.json it cut
+		// (.broken), and the write is said out loud rather than done quietly.
+		broken := pinJournalPath() + ".broken"
+		log.Printf("plugins: an unfinished pin can't be read from %s: %s — kept as %s for whoever can",
+			pinJournalName, firstLine(string(b)), broken)
+		if err := os.Rename(pinJournalPath(), broken); err != nil {
+			log.Printf("plugins: and it couldn't even be moved aside: %v", err)
+		}
 		return pinJournal{}, false
 	}
 	return j, true
+}
+
+// firstLine is the start of a file, said short enough for a log line.
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	s = strings.TrimSpace(s)
+	if len(s) > 80 {
+		return s[:80] + "…"
+	}
+	return s
 }
 
 // write says the pin has begun, before the pin is made: without the journal
@@ -217,37 +253,46 @@ func (j pinJournal) undo() error {
 	return errors.Join(errs...)
 }
 
-// unpinLeftover finishes the transaction a magpie that was killed, crashed,
-// or lost power mid-update left unfinished: it puts back the branch a pinned
-// leftover was written over, and calls off the journal only when the files
-// are known to be as they were.
+// unpinLeftover finishes the transaction a magpie that was killed, crashed, or
+// lost power mid-update left unfinished: it puts back the branch the pinned
+// leftover was written over, and calls off the journal only when the files are
+// known to say the branch again.
+//
+// Its error says plugins/ is still mid-transaction, which is not a thing to run
+// Bun over: an update of a spec naming a commit asks that branch nothing, so
+// either command — the offline one and the online retry of it — would install
+// the leftover commit and report the plugin updated. fromCache stops on it
+// rather than counting it as a cache miss.
+//
+// The journal is kept until the undo is actually made, however long that takes.
+// What it holds is the only record of the spec the pin replaced; dropping it
+// after a day of failing is the permanent freeze this change exists to avoid,
+// arrived at by a different road — a permissions fix, a file handle Windows
+// finally lets go of, and there would be nothing left to undo by. What is
+// limited instead is the saying: once per plugin per run of magpie.
 //
 // It is run where plugins/ is about to be read or written — at magpie's start
-// (KeepUpdated) and at each bun command's mending (mendPackageJSON) — because
-// the leftover's harm is read into the plan before it is acted on: an update
-// of a spec that names a commit doesn't ask the branch anything, so the plugin
-// would stay at that commit through every update after it. installMu held.
-func unpinLeftover() {
+// (KeepUpdated) and at each bun command's mending (mendPackageJSON) — because the
+// leftover's harm is read into the plan before it is acted on. installMu held.
+func unpinLeftover() error {
 	j, ok := readPinJournal()
 	if !ok {
-		return
+		return nil
 	}
 	err := j.undo()
 	if err == nil {
 		log.Printf("plugins: %s: the branch its updates come from was put back after a run that didn't finish%s",
 			j.Name, pinnedSince(j.Made))
+		pinSaid.Delete(j.Name)
 		j.done()
-		return
+		return nil
 	}
-	// asked for again at the next boundary, which is what the journal stands
-	// for; a day of boundaries not managing it is a directory magpie can't
-	// write, and saying so once more each time helps nobody
-	if st, serr := os.Stat(pinJournalPath()); serr == nil && time.Since(st.ModTime()) > pinLeft {
-		log.Printf("plugins: %s: left at %s, and given up on after a day: %v", j.Name, j.Pinned, err)
-		j.done()
-		return
+	if _, first := pinSaid.LoadOrStore(j.Name, true); first {
+		log.Printf("plugins: %s: still pinned at %s, so its update is stopped rather than made over it: %v",
+			j.Name, j.Pinned, err)
 	}
-	log.Printf("plugins: %s: still pinned at %s: %v", j.Name, j.Pinned, err)
+	return fmt.Errorf("%s is left at %s by an update that never finished its undo, and it can't be put back: %w",
+		j.Name, j.Pinned, err)
 }
 
 // pinnedSince is the " (pinned since 2027-01-01T10:00:00Z)" of an undo after a
@@ -259,44 +304,60 @@ func pinnedSince(made string) string {
 	return " (pinned since " + made + ")"
 }
 
-// pinFetchedCommit, for a bun update --offline of a git plugin, writes
-// plugins/package.json and plugins/bun.lock naming the commit fetchAlone put
-// in Bun's cache, and returns a function to call after the run: with true
-// the unpinned dependency literals go back (package.json and the lock's
-// workspaces section), the lock's packages entry staying at the fetched
-// commit; with false both files go back as they were. The function's error is
-// an undo that didn't happen, which is not a thing to lose: the journal stands
-// and the next bun run or magpie start finishes it (unpinLeftover).
-// nil is returned when there is nothing to pin: not an update, a non-git
-// fetch, a spec already at a commit, no bun.lock entry read from the fetch, or
-// a pin earlier than this one that isn't undone yet.
+// pinFetchedCommit, for a bun update --offline of a git plugin, tells three
+// things apart — which is the whole of the care here, because two of them look
+// the same from where the command is run:
 //
-// Why: Bun 1.5.0's --offline update of a git dependency re-resolves the
-// branch from the network even with the commit already in its cache and in
-// bun.lock, and fails with "is not in the cache" — so every git update
-// fetched the commit twice, once into the cache by the fetch and once
-// online by the command that couldn't use it (92 of the 99 cache misses in
-// the field log). An --offline update of a spec pinned to a commit installs
-// from the cache, and --offline add of a plugin whose fetch already filled
-// the cache does too, which is why only the update fell back. Pinning the
-// two files for the run is what lets the fetch's cache be used; putting the
-// branch literal back after it is what keeps the next update re-resolving
-// the branch. installMu held.
-func (w *wanted) pinFetchedCommit(args []string) func(bool) error {
+//	finish nil,  blocked nil  — nothing to pin. Run the command as it is.
+//	finish set,  blocked nil  — the files name the fetched commit now. Call
+//	                            finish after the run, whatever it says.
+//	finish nil,  blocked set  — an update before this one left the plugin
+//	                            pinned and that pin can't be undone. Run
+//	                            nothing: not the offline command, and not the
+//	                            online retry of it.
+//
+// Running anything over an undone pin is the harm, not a delay: the files name a
+// commit, a commit is a spec no update re-resolves, so both commands install
+// what is already there and report the plugin updated. What the plugin is then
+// held at is a commit from a run that ended, which is what this whole change
+// exists to avoid — reached by the road of failing to put it back rather than by
+// the road of being killed over it.
+//
+// A pin of another plugin doesn't stop this one: the leftover is one dependency's
+// literal in files every plugin's update writes, and pinning, running and undoing
+// touch only the named one. Its own journal is asked about again at every
+// boundary, which is where its undo comes from in the end.
+//
+// Why the pin at all: Bun 1.5.0's --offline update of a git dependency
+// re-resolves the branch from the network even with the commit already in its
+// cache and in bun.lock, and fails with "is not in the cache" — so every git
+// update fetched the commit twice, once into the cache by the fetch and once
+// online by the command that couldn't use it (92 of the 99 cache misses in the
+// field log). An --offline update of a spec pinned to a commit installs from the
+// cache, and --offline add of a plugin whose fetch already filled the cache does
+// too, which is why only the update fell back. Pinning the two files for the run
+// is what lets the fetch's cache be used; putting the branch literal back after
+// it is what keeps the next update re-resolving the branch. installMu held.
+func (w *wanted) pinFetchedCommit(args []string) (finish func(bool) error, blocked error) {
 	if len(args) < 1 || args[0] != "update" {
-		return nil
+		return nil, nil
 	}
-	// a pin left by a run that never finished was undone by the boundary that
-	// got here (mendPackageJSON before every command that reads these files),
-	// and if its undo is still failing nothing is pinned on top of it
-	if j, left := readPinJournal(); left {
-		// its undo is failing, so nothing is pinned on top of it: the
-		// offline run is skipped and the update made online as it was
-		// before, which is slow and never wrong
-		log.Printf("plugins: %s: not pinned for its offline update: %s is still pinned at %s",
-			w.name, j.Name, j.Pinned)
-		return nil
+	// the boundary that got here (mendPackageJSON, before every command that
+	// reads these files) already asked for the undo of a leftover, so a journal
+	// still standing is one that couldn't be finished, not one not yet tried
+	if j, left := readPinJournal(); left && j.Name == w.name {
+		return nil, fmt.Errorf("%s is still pinned at %s by an update that never finished its undo: it is not updated until that is undone",
+			j.Name, j.Pinned)
 	}
+	return w.pinForTheRun(args), nil
+}
+
+// pinForTheRun is the pin itself: plugins/package.json and plugins/bun.lock
+// written to name the commit fetchAlone put in Bun's cache, with the function
+// that ends the transaction returned with it. nil is returned when there is
+// nothing to pin: a non-git fetch, a spec already at a commit, a lock with no
+// entry read from the fetch, or a file that won't be written. installMu held.
+func (w *wanted) pinForTheRun(args []string) func(bool) error {
 	if w.commit == "" || w.lockEntry == "" || w.name == "" {
 		return nil
 	}

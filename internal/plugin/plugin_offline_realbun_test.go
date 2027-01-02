@@ -393,10 +393,10 @@ func TestRealBunOfflineRefusesABranchSpec(t *testing.T) {
 		t.Fatalf("the fetch had %s, want the repository's %s", w.commit, second)
 	}
 	installMu.Lock()
-	finish := w.pinFetchedCommit([]string{"update", "--ignore-scripts", name})
-	if finish == nil {
+	finish, blocked := w.pinFetchedCommit([]string{"update", "--ignore-scripts", name})
+	if finish == nil || blocked != nil {
 		installMu.Unlock()
-		t.Fatal("nothing was pinned to install from the cache")
+		t.Fatalf("nothing was pinned to install from the cache: %v", blocked)
 	}
 	out, err = bunCommand(f.ctx, bun, Dir(), "update", "--ignore-scripts", "--offline", name).CombinedOutput()
 	undo := finish(true)

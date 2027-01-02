@@ -106,6 +106,21 @@ func pluginsFiles(t *testing.T) *wanted {
 	return &wanted{name: "two", commit: twoCommit, lockEntry: twoEntry}
 }
 
+// pinIt pins the way an offline update of w would, and fails the test when the
+// pin is refused or isn't made at all: these tests are about what a run leaves
+// behind, so it has to be the run's own function that leaves it.
+func pinIt(t *testing.T, w *wanted) func(bool) error {
+	t.Helper()
+	finish, blocked := w.pinFetchedCommit([]string{"update", "--ignore-scripts", w.name})
+	if blocked != nil {
+		t.Fatalf("the pin was refused: %v", blocked)
+	}
+	if finish == nil {
+		t.Fatal("nothing was pinned")
+	}
+	return finish
+}
+
 // readPlugins is what the two files and the journal say now.
 func readPlugins(t *testing.T) (pj, lock, journal string) {
 	t.Helper()
@@ -154,10 +169,7 @@ func TestOfflinePinOnARealLockfile(t *testing.T) {
 		t.Fatalf("fetchedEntry cut %q, want the entry to its closing bracket", got)
 	}
 
-	finish := w.pinFetchedCommit([]string{"update", "--ignore-scripts", "two"})
-	if finish == nil {
-		t.Fatal("nothing was pinned")
-	}
+	finish := pinIt(t, w)
 
 	// while the run is in flight, both files name the commit
 	pj, lock, journal := readPlugins(t)
@@ -213,10 +225,7 @@ func TestOfflinePinOnARealLockfile(t *testing.T) {
 func TestUnpinLeftoverUndoesAKilledRunsPin(t *testing.T) {
 	pluginsHome(t)
 	w := pluginsFiles(t)
-	finish := w.pinFetchedCommit([]string{"update", "--ignore-scripts", "two"})
-	if finish == nil {
-		t.Fatal("nothing was pinned")
-	}
+	finish := pinIt(t, w)
 	_ = finish // never called: this is the magpie that was stopped mid-run
 
 	pj, lock, journal := readPlugins(t)
@@ -249,10 +258,7 @@ func TestUnpinLeftoverUndoesAKilledRunsPin(t *testing.T) {
 func TestUnpinLeftoverWithNothingLeftToUndo(t *testing.T) {
 	pluginsHome(t)
 	w := pluginsFiles(t)
-	finish := w.pinFetchedCommit([]string{"update", "--ignore-scripts", "two"})
-	if finish == nil {
-		t.Fatal("nothing was pinned")
-	}
+	_ = pinIt(t, w)
 	// as after a run that rewrote the files itself
 	pj, lock, _ := readPlugins(t)
 	if err := os.WriteFile(filepath.Join(Dir(), "package.json"),
@@ -269,8 +275,8 @@ func TestUnpinLeftoverWithNothingLeftToUndo(t *testing.T) {
 	}
 	// and with the journal gone the next update pins again
 	pluginsFiles(t)
-	if w.pinFetchedCommit([]string{"update", "--ignore-scripts", "two"}) == nil {
-		t.Fatal("no pin after the leftover was cleared")
+	if finish, blocked := w.pinFetchedCommit([]string{"update", "--ignore-scripts", "two"}); finish == nil || blocked != nil {
+		t.Fatalf("no pin after the leftover was cleared: %v", blocked)
 	}
 }
 
@@ -282,10 +288,7 @@ func TestUnpinLeftoverWithNothingLeftToUndo(t *testing.T) {
 func TestUnpinLeftoverKeepsTrying(t *testing.T) {
 	pluginsHome(t)
 	w := pluginsFiles(t)
-	finish := w.pinFetchedCommit([]string{"update", "--ignore-scripts", "two"})
-	if finish == nil {
-		t.Fatal("nothing was pinned")
-	}
+	finish := pinIt(t, w)
 	// plugins/ can't be written: package.json reads as well as ever, so the
 	// undo gets as far as putting the branch down and fails there — which is
 	// the failure a shadowed error variable used to lose entirely
@@ -317,22 +320,63 @@ func TestUnpinLeftoverKeepsTrying(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(Dir(), "package.json"), []byte("{ not json\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if w.pinFetchedCommit([]string{"update", "--ignore-scripts", "two"}) != nil {
+	if _, blocked := w.pinFetchedCommit([]string{"update", "--ignore-scripts", "two"}); blocked == nil {
 		t.Fatal("a second pin was made over an unfinished one")
 	}
 
-	// a day of boundaries not managing it is given up on, once, and said
-	old := time.Now().Add(-pinLeft - time.Hour)
+	// a day of failing boundaries doesn't buy its removal: the journal is the only
+	// note of the spec the pin replaced, and without it the plugin stays frozen
+	// the moment plugins/ can be written again, with nothing left to undo by
+	old := time.Now().Add(-24*time.Hour - time.Hour)
 	if err := os.Chtimes(pinJournalPath(), old, old); err != nil {
 		t.Fatal(err)
 	}
-	unpinLeftover()
-	if _, _, journal := readPlugins(t); journal != "" {
-		t.Fatal("a day-old failed journal wasn't given up on")
+	if err := unpinLeftover(); err == nil {
+		t.Fatal("unpinLeftover was satisfied with an unreadable package.json")
 	}
-	pluginsFiles(t)
-	if w.pinFetchedCommit([]string{"update", "--ignore-scripts", "two"}) == nil {
-		t.Fatal("nothing can be pinned after the stale journal was cleared")
+	if _, _, journal := readPlugins(t); journal == "" {
+		t.Fatal("failing for a day threw the record away")
+	}
+	// and that same record is what undoes the pin once there's a way to write it
+	if err := os.WriteFile(filepath.Join(Dir(), "package.json"), []byte(pluginsPJ), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := unpinLeftover(); err != nil {
+		t.Fatalf("the kept journal didn't undo the pin once it could: %v", err)
+	}
+	pj, lock, journal = readPlugins(t)
+	if journal != "" {
+		t.Fatal("the journal stands after the undo it was kept for")
+	}
+	if got := depOf(t, pj, "two"); got != twoBranch || !strings.Contains(lock, `"two": "`+twoBranch+`"`) {
+		t.Fatalf("the late undo left %q / %s", got, lock)
+	}
+}
+
+// A journal magpie can't read is put aside under its own name rather than
+// deleted: if the files around it name a commit, it is the only note of the spec
+// the pin replaced. Removing it quietly is the freeze with the record destroyed,
+// so the bytes stay where a person can find them and the name is free again for a
+// pin that can undo itself.
+func TestCorruptJournalIsPutAsideNotDeleted(t *testing.T) {
+	pluginsHome(t)
+	w := pluginsFiles(t)
+	path := pinJournalPath()
+	if err := os.WriteFile(path, []byte("{ the fields magpie undoes by are gone"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, left := readPinJournal(); left {
+		t.Fatal("an unreadable journal read as a transaction to undo")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("the unreadable journal is still where the next pin would be written over it")
+	}
+	b, err := os.ReadFile(path + ".broken")
+	if err != nil || !strings.Contains(string(b), "fields magpie undoes by") {
+		t.Fatalf("the unreadable journal wasn't kept for whoever can read it: %v (%s)", err, b)
+	}
+	if finish, blocked := w.pinFetchedCommit([]string{"update", "--ignore-scripts", "two"}); finish == nil || blocked != nil {
+		t.Fatalf("nothing was pinned once the unreadable journal was put aside: %v", blocked)
 	}
 }
 
@@ -344,9 +388,7 @@ func TestUnpinLeftoverKeepsTrying(t *testing.T) {
 func TestMagpieStartUndoesALeftoverPin(t *testing.T) {
 	pluginsHome(t)
 	w := pluginsFiles(t)
-	if w.pinFetchedCommit([]string{"update", "--ignore-scripts", "two"}) == nil {
-		t.Fatal("the pin of a git update wasn't made at all")
-	}
+	pinIt(t, w)
 	if _, _, journal := readPlugins(t); journal == "" {
 		t.Fatal("nothing to recover by")
 	}

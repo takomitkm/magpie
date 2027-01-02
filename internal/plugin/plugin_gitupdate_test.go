@@ -245,10 +245,7 @@ func TestGitUpdateUndoesALeftoverPin(t *testing.T) {
 	if w.commit == "" || w.lockEntry == "" {
 		t.Fatalf("the update left nothing to pin by: %+v", w)
 	}
-	finish := w.pinFetchedCommit([]string{"update", "--ignore-scripts", w.name})
-	if finish == nil {
-		t.Fatal("the pin of a git update wasn't made at all")
-	}
+	finish := pinIt(t, w)
 	_ = finish // and never called
 	if b, err := os.ReadFile(filepath.Join(Dir(), "package.json")); err != nil ||
 		!strings.Contains(string(b), "#"+w.commit) {
@@ -286,6 +283,92 @@ func TestGitUpdateUndoesALeftoverPin(t *testing.T) {
 	}
 	if _, err := os.Stat(pinJournalPath()); !os.IsNotExist(err) {
 		t.Fatalf("the journal of a recovered transaction stands: %v", err)
+	}
+}
+
+// The other half of the transaction: where a leftover pin can't be undone, no
+// Bun command runs at all — not the offline one, and not the online retry a cache
+// miss would otherwise reach. Both read the same pinned files, and both would
+// report the plugin updated while it stays at the commit of a run that ended; so
+// an unfinished transaction stops the command rather than being routed around as
+// "offline didn't work, ask again online".
+func TestGitUpdateStopsForAnUnrecoverablePin(t *testing.T) {
+	github, _ := gitSandbox(t)
+	t.Setenv("MAGPIE_FAKE_BUN_OFFLINE_GIT", "1")
+	if os.Geteuid() == 0 {
+		t.Skip("run as root, where a folder's mode doesn't make it unwritable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	repo := newGitRepo(t, filepath.Join(github, "owner", "repo.git"))
+	const spec = "github:owner/repo"
+	if _, err := Add(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	repo.release("2.0.0")
+	forgetHeads()
+	if err := Update(ctx); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if v := Installed(spec); v != "2.0.0" {
+		t.Fatalf("installed %s, want 2.0.0", v)
+	}
+
+	// the transaction of a run that will not come back to undo it
+	w := &wanted{
+		name:      "my-oc-plugin",
+		commit:    GitCommit(spec),
+		lockEntry: fetchedEntry("my-oc-plugin", lockPackages(t)),
+	}
+	pinIt(t, w)
+	if _, err := os.Stat(pinJournalPath()); err != nil {
+		t.Fatalf("nothing to stop on: %v", err)
+	}
+
+	// and no way to undo it: plugins/ takes no writes
+	bun, err := Bun(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(Dir(), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	asked := len(bunRuns(t, os.Getenv("HOME")))
+	runCtx := context.WithValue(context.Background(), wantedKey{}, w)
+	out, err := runBun(runCtx, bun, "update", "--ignore-scripts", w.name)
+	asked = len(bunRuns(t, os.Getenv("HOME"))) - asked
+	if cerr := os.Chmod(Dir(), 0o700); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if err == nil {
+		t.Fatalf("the update ran over an undone pin, and said nothing: %s", out)
+	}
+	if !strings.Contains(err.Error(), "still pinned") {
+		t.Fatalf("it stopped for something else than the pin: %v", err)
+	}
+	if asked != 0 {
+		t.Fatalf("bun was run %d time(s) over an unfinished transaction", asked)
+	}
+	// the stop is a stop, not a cache miss dressed up as one: runBun gave its
+	// command's own output back empty rather than sending the online retry
+	if len(out) != 0 {
+		t.Fatalf("a command ran after all: %s", out)
+	}
+
+	// and once there's a way to write, the journal that held the stop is what
+	// takes the pin back and lets the update through
+	if _, err := runBun(runCtx, bun, "update", "--ignore-scripts", w.name); err != nil {
+		t.Fatalf("the update after plugins/ could be written again: %v", err)
+	}
+	if _, err := os.Stat(pinJournalPath()); !os.IsNotExist(err) {
+		t.Fatalf("the journal of a finished transaction stands: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(Dir(), "package.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"`+w.name+`": "`+spec+`"`) {
+		t.Fatalf("package.json still doesn't say the branch:\n%s", b)
 	}
 }
 
